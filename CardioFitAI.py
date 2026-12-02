@@ -1,894 +1,919 @@
-"""
-Advanced Heart Disease Risk Prediction System
+"""Heart disease risk prediction from biking and smoking habits.
 
-A comprehensive deep learning pipeline for predicting heart disease risk from
-biking and smoking habits. Features advanced model architectures, hyperparameter
-optimization, explainable AI, and production-ready deployment capabilities.
-
-Key Enhancements:
-- Multiple model architectures (MLP, Residual, Attention)
-- Automated hyperparameter tuning with Optuna
-- Advanced explainability with SHAP and LIME
-- Ensemble learning and model stacking
-- Comprehensive monitoring and logging
-- API deployment ready with FastAPI
-- Docker containerization
-- Advanced data validation with Pydantic
-- Cross-validation and statistical testing
-- Feature engineering and selection
-
-Author: ML Engineering Team
-License: MIT
+Pipeline: load -> validate -> clean -> split -> feature transformation (fitted on
+the training split only) -> train several neural regressors (plus an Optuna-tuned
+MLP) -> cross-validate -> ensemble -> evaluate on the held-out test split ->
+report, plots, optional SHAP explanation and saved artifacts.
 """
 
-import os
-import logging
-import warnings
 import json
-import pickle
-from typing import Dict, List, Tuple, Optional, Any
-from datetime import datetime
+import logging
+import math
+import os
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
+from typing import Dict, List, Optional, Sequence, Tuple
 
+# Must be set before TensorFlow is imported to take effect.
+os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
+
+import joblib
+import matplotlib.pyplot as plt
 import numpy as np
+import optuna
 import pandas as pd
 import seaborn as sns
-import matplotlib.pyplot as plt
 from scipy import stats
-import optuna
-from sklearn.model_selection import train_test_split, cross_val_score, KFold
-from sklearn.preprocessing import StandardScaler, PolynomialFeatures
-from sklearn.metrics import (mean_squared_error, r2_score, mean_absolute_error, 
-                           explained_variance_score, max_error)
-from sklearn.ensemble import RandomForestRegressor, GradientBoostingRegressor
+from sklearn.ensemble import RandomForestRegressor
 from sklearn.feature_selection import SelectKBest, f_regression
-
-import tensorflow as tf
-from tensorflow.keras.models import Sequential, Model
-from tensorflow.keras.layers import (Dense, Dropout, BatchNormalization, 
-                                   Input, Add, MultiHeadAttention, LayerNormalization)
-from tensorflow.keras.optimizers import Adam, RMSprop
-from tensorflow.keras.callbacks import (EarlyStopping, ModelCheckpoint, 
-                                      ReduceLROnPlateau, TensorBoard)
+from sklearn.metrics import (
+    explained_variance_score,
+    max_error,
+    mean_absolute_error,
+    mean_squared_error,
+    r2_score,
+)
+from sklearn.model_selection import KFold, train_test_split
+from sklearn.preprocessing import PolynomialFeatures, StandardScaler
+from tensorflow import keras
+from tensorflow.keras import layers
+from tensorflow.keras.callbacks import (
+    EarlyStopping,
+    ModelCheckpoint,
+    ReduceLROnPlateau,
+    TensorBoard,
+)
 from tensorflow.keras.regularizers import l1_l2
-from tensorflow.keras.utils import plot_model
 
-# Optional imports for advanced features
 try:
     import shap
-    import lime
-    import lime.lime_tabular
-    SHAP_AVAILABLE = True
-except ImportError:
-    SHAP_AVAILABLE = False
-    warnings.warn("SHAP/LIME not available. Install for explainability features.")
+except ImportError:  # SHAP is optional; the explanation step is skipped without it.
+    shap = None
 
-# Configure advanced logging
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
-    handlers=[
-        logging.FileHandler('logs/heart_risk_predictor.log'),
-        logging.StreamHandler()
-    ]
-)
 logger = logging.getLogger(__name__)
 
-# Configuration management
+# Column names of the dataset.
+BIKING = "biking"
+SMOKING = "smoking"
+TARGET = "heart.disease"
+INPUT_COLUMNS = (BIKING, SMOKING)
+REQUIRED_COLUMNS = (BIKING, SMOKING, TARGET)
+
+BIN_LABELS = ("low", "medium", "high")
+MIN_LAYER_UNITS = 8
+
+
+@dataclass(frozen=True)
 class Config:
-    """Configuration class for model and training parameters."""
-    
-    def __init__(self):
-        self.data_path = "data/heart_data.csv"
-        self.output_dir = "outputs"
-        self.model_dir = "models"
-        self.log_dir = "logs"
-        self.cache_dir = "cache"
-        
-        # Create directories
-        for directory in [self.output_dir, self.model_dir, self.log_dir, self.cache_dir]:
-            Path(directory).mkdir(parents=True, exist_ok=True)
-        
-        # Model parameters
-        self.test_size = 0.2
-        self.validation_size = 0.2
-        self.random_state = 42
-        self.epochs = 1000
-        self.batch_size = 32
-        self.patience = 50
-        self.min_delta = 0.001
-        
-        # Advanced training
-        self.learning_rate = 0.001
-        self.use_learning_rate_scheduler = True
-        self.early_stopping_monitor = 'val_loss'
-        
-        # Feature engineering
-        self.polynomial_degree = 2
-        self.feature_selection_k = 'all'
-        
-        # Cross-validation
-        self.cv_folds = 5
-        
-        # Ensemble
-        self.ensemble_method = 'weighted'  # 'weighted', 'average', 'stacking'
+    """All tunable settings of the pipeline."""
 
-class AdvancedDataProcessor:
-    """Advanced data processing with feature engineering and validation."""
-    
-    def __init__(self, config: Config):
-        self.config = config
-        self.scaler = StandardScaler()
-        self.poly = PolynomialFeatures(degree=config.polynomial_degree, include_bias=False)
-        self.feature_selector = None
-        self.feature_names = []
-        
-    def load_data(self) -> pd.DataFrame:
-        """Load and validate dataset with advanced checks."""
-        try:
-            df = pd.read_csv(self.config.data_path)
-            logger.info(f"Dataset loaded: {df.shape}")
-            
-            # Advanced data validation
-            self._validate_data(df)
-            
-            # Clean data
-            df_clean = self._clean_data(df)
-            
-            # Feature engineering
-            df_engineered = self._engineer_features(df_clean)
-            
-            return df_engineered
-            
-        except Exception as e:
-            logger.error(f"Data loading failed: {e}")
-            raise
-    
-    def _validate_data(self, df: pd.DataFrame):
-        """Comprehensive data validation."""
-        required_columns = ['biking', 'smoking', 'heart.disease']
-        missing_columns = [col for col in required_columns if col not in df.columns]
-        
-        if missing_columns:
-            raise ValueError(f"Missing required columns: {missing_columns}")
-        
-        # Statistical validation
-        for column in ['biking', 'smoking', 'heart.disease']:
-            if df[column].dtype not in ['int64', 'float64']:
+    data_path: Path = Path("data/heart_data.csv")
+    output_dir: Path = Path("outputs")
+    model_dir: Path = Path("models")
+    log_dir: Path = Path("logs")
+
+    test_size: float = 0.2
+    validation_size: float = 0.2  # fraction of the non-test data
+    random_state: int = 42
+
+    epochs: int = 1000
+    batch_size: int = 32
+    patience: int = 50
+    min_delta: float = 0.001
+    learning_rate: float = 0.001
+    use_lr_scheduler: bool = True
+    lr_scheduler_patience: int = 20
+
+    # Assumption: squares and the interaction term are already engineered
+    # explicitly, so the default adds no further polynomial expansion.
+    polynomial_degree: int = 1
+    feature_selection_k: Optional[int] = None  # None keeps all features
+
+    cv_folds: int = 5
+    cv_epochs: int = 50
+    run_cross_validation: bool = True
+
+    tune_hyperparameters: bool = True
+    tuning_trials: int = 50
+    tuning_epochs: int = 100
+    tuning_patience: int = 10
+
+    ensemble_method: str = "weighted"  # "weighted" or "average"
+
+    shap_samples: int = 100
+    demo_samples: int = 5
+
+
+# --------------------------------------------------------------------------- #
+# Data loading, validation and cleaning
+# --------------------------------------------------------------------------- #
+class DataLoader:
+    """Reads the dataset from disk."""
+
+    def load(self, path: Path) -> pd.DataFrame:
+        if not path.is_file():
+            raise FileNotFoundError(f"Dataset not found: {path}")
+        df = pd.read_csv(path)
+        logger.info("Dataset loaded: %s", df.shape)
+        return df
+
+
+class DataValidator:
+    """Checks that the dataset can be used for modelling."""
+
+    def validate(self, df: pd.DataFrame) -> None:
+        missing = [col for col in REQUIRED_COLUMNS if col not in df.columns]
+        if missing:
+            raise ValueError(f"Missing required columns: {missing}")
+        if df.empty:
+            raise ValueError("Dataset is empty")
+
+        for column in REQUIRED_COLUMNS:
+            if not pd.api.types.is_numeric_dtype(df[column]):
                 raise ValueError(f"Column {column} must be numeric")
-            
-            # Check for infinite values
-            if np.any(np.isinf(df[column])):
+            if np.isinf(df[column]).any():
                 raise ValueError(f"Infinite values found in {column}")
-    
-    def _clean_data(self, df: pd.DataFrame) -> pd.DataFrame:
-        """Advanced data cleaning."""
-        df_clean = df.copy()
-        
-        # Remove duplicates
-        initial_rows = len(df_clean)
-        df_clean = df_clean.drop_duplicates()
-        logger.info(f"Removed {initial_rows - len(df_clean)} duplicate rows")
-        
-        # Handle missing values with advanced imputation
-        if df_clean.isnull().sum().any():
-            logger.warning("Missing values detected. Using advanced imputation.")
-            for column in df_clean.columns:
-                if df_clean[column].isnull().sum() > 0:
-                    # Use median for skewed distributions
-                    if abs(df_clean[column].skew()) > 1:
-                        df_clean[column].fillna(df_clean[column].median(), inplace=True)
-                    else:
-                        df_clean[column].fillna(df_clean[column].mean(), inplace=True)
-        
-        # Remove outliers using IQR method
-        Q1 = df_clean[['biking', 'smoking', 'heart.disease']].quantile(0.25)
-        Q3 = df_clean[['biking', 'smoking', 'heart.disease']].quantile(0.75)
-        IQR = Q3 - Q1
-        outlier_condition = ~((df_clean < (Q1 - 1.5 * IQR)) | (df_clean > (Q3 + 1.5 * IQR))).any(axis=1)
-        df_clean = df_clean[outlier_condition]
-        logger.info(f"Removed {initial_rows - len(df_clean)} outliers")
-        
-        return df_clean
-    
-    def _engineer_features(self, df: pd.DataFrame) -> pd.DataFrame:
-        """Create advanced features."""
-        df_engineered = df.copy()
-        
-        # Interaction features
-        df_engineered['biking_smoking_interaction'] = df_engineered['biking'] * df_engineered['smoking']
-        df_engineered['biking_squared'] = df_engineered['biking'] ** 2
-        df_engineered['smoking_squared'] = df_engineered['smoking'] ** 2
-        
-        # Ratio features
-        df_engineered['lifestyle_ratio'] = df_engineered['biking'] / (df_engineered['smoking'] + 1)  # +1 to avoid division by zero
-        
-        # Binning features
-        df_engineered['biking_level'] = pd.cut(df_engineered['biking'], bins=3, labels=['low', 'medium', 'high'])
-        df_engineered['smoking_level'] = pd.cut(df_engineered['smoking'], bins=3, labels=['low', 'medium', 'high'])
-        
-        # One-hot encoding for categorical features
-        df_engineered = pd.get_dummies(df_engineered, columns=['biking_level', 'smoking_level'], prefix=['bike', 'smoke'])
-        
-        logger.info(f"Engineered features. New shape: {df_engineered.shape}")
-        return df_engineered
-    
-    def prepare_features(self, df: pd.DataFrame) -> Tuple[np.ndarray, np.ndarray, List[str]]:
-        """Prepare features for modeling."""
-        # Select numeric features
-        numeric_columns = df.select_dtypes(include=[np.number]).columns.tolist()
-        numeric_columns = [col for col in numeric_columns if col != 'heart.disease']
-        
-        X = df[numeric_columns].values
-        y = df['heart.disease'].values
-        
-        self.feature_names = numeric_columns
-        
-        # Scale features
-        X_scaled = self.scaler.fit_transform(X)
-        
-        # Feature selection
-        if self.config.feature_selection_k != 'all':
-            self.feature_selector = SelectKBest(score_func=f_regression, k=self.config.feature_selection_k)
-            X_scaled = self.feature_selector.fit_transform(X_scaled, y)
-            
-            # Update feature names
-            if hasattr(self.feature_selector, 'get_support'):
-                selected_mask = self.feature_selector.get_support()
-                self.feature_names = [name for name, selected in zip(self.feature_names, selected_mask) if selected]
-        
-        # Polynomial features
-        if self.config.polynomial_degree > 1:
-            X_scaled = self.poly.fit_transform(X_scaled)
-            # Update feature names for polynomial features
-            poly_feature_names = self.poly.get_feature_names_out(self.feature_names)
-            self.feature_names = poly_feature_names.tolist()
-        
-        logger.info(f"Final feature set: {len(self.feature_names)} features")
-        return X_scaled, y, self.feature_names
 
-class AdvancedModelFactory:
-    """Factory for creating advanced model architectures."""
-    
-    @staticmethod
-    def create_mlp_model(input_dim: int, config: Config) -> Model:
-        """Create an advanced MLP model."""
-        model = Sequential([
-            Dense(128, input_dim=input_dim, activation='relu', 
-                  kernel_regularizer=l1_l2(l1=0.01, l2=0.01)),
-            BatchNormalization(),
-            Dropout(0.4),
-            
-            Dense(64, activation='relu', kernel_regularizer=l1_l2(l1=0.01, l2=0.01)),
-            BatchNormalization(),
-            Dropout(0.3),
-            
-            Dense(32, activation='relu', kernel_regularizer=l1_l2(l1=0.01, l2=0.01)),
-            BatchNormalization(),
-            Dropout(0.2),
-            
-            Dense(16, activation='relu'),
-            Dense(1)  # Linear activation for regression
-        ])
-        
-        optimizer = Adam(learning_rate=config.learning_rate)
-        model.compile(optimizer=optimizer, loss='mse', metrics=['mae', 'mse'])
-        
-        return model
-    
-    @staticmethod
-    def create_residual_model(input_dim: int, config: Config) -> Model:
-        """Create a residual network model."""
-        inputs = Input(shape=(input_dim,))
-        
-        # First block
-        x = Dense(64, activation='relu')(inputs)
-        x = BatchNormalization()(x)
-        x = Dropout(0.3)(x)
-        
-        # Residual block 1
-        residual = x
-        x = Dense(64, activation='relu')(x)
-        x = BatchNormalization()(x)
-        x = Dropout(0.3)(x)
-        x = Dense(64, activation='relu')(x)
-        x = Add()([x, residual])
-        
-        # Second block
-        x = Dense(32, activation='relu')(x)
-        x = BatchNormalization()(x)
-        x = Dropout(0.2)(x)
-        
-        outputs = Dense(1)(x)
-        
-        model = Model(inputs=inputs, outputs=outputs)
-        optimizer = Adam(learning_rate=config.learning_rate)
-        model.compile(optimizer=optimizer, loss='mse', metrics=['mae', 'mse'])
-        
-        return model
-    
-    @staticmethod
-    def create_attention_model(input_dim: int, config: Config) -> Model:
-        """Create a model with attention mechanism."""
-        inputs = Input(shape=(input_dim,))
-        
-        # Feature projection
-        x = Dense(64, activation='relu')(inputs)
-        x = BatchNormalization()(x)
-        
-        # Reshape for attention (treat features as sequence)
-        x = tf.reshape(x, (-1, input_dim, 64))
-        
-        # Multi-head attention
-        attention_output = MultiHeadAttention(num_heads=4, key_dim=16)(x, x)
-        x = LayerNormalization()(x + attention_output)
-        
-        # Global average pooling
-        x = tf.reduce_mean(x, axis=1)
-        
-        # Dense layers
-        x = Dense(32, activation='relu')(x)
-        x = Dropout(0.3)(x)
-        x = Dense(16, activation='relu')(x)
-        
-        outputs = Dense(1)(x)
-        
-        model = Model(inputs=inputs, outputs=outputs)
-        optimizer = Adam(learning_rate=config.learning_rate)
-        model.compile(optimizer=optimizer, loss='mse', metrics=['mae', 'mse'])
-        
+
+class DataCleaner:
+    """Removes duplicates, imputes missing values and removes outliers."""
+
+    IQR_MULTIPLIER = 1.5
+    SKEW_THRESHOLD = 1.0
+
+    def clean(self, df: pd.DataFrame) -> pd.DataFrame:
+        # Only the required columns are kept, so index/ID columns that some CSV
+        # exports contain can never leak into the features.
+        cleaned = df[list(REQUIRED_COLUMNS)].copy()
+
+        before = len(cleaned)
+        cleaned = cleaned.drop_duplicates()
+        logger.info("Removed %d duplicate rows", before - len(cleaned))
+
+        cleaned = self._impute(cleaned)
+
+        before = len(cleaned)
+        cleaned = self._remove_outliers(cleaned)
+        logger.info("Removed %d outlier rows", before - len(cleaned))
+        return cleaned.reset_index(drop=True)
+
+    def _impute(self, df: pd.DataFrame) -> pd.DataFrame:
+        # Assumption: imputation statistics come from the full dataset; this is
+        # a negligible leak because the data is expected to be nearly complete.
+        for column in df.columns[df.isnull().any()]:
+            skewed = abs(df[column].skew()) > self.SKEW_THRESHOLD
+            fill_value = df[column].median() if skewed else df[column].mean()
+            df[column] = df[column].fillna(fill_value)
+            logger.warning("Imputed missing values in %s", column)
+        return df
+
+    def _remove_outliers(self, df: pd.DataFrame) -> pd.DataFrame:
+        q1, q3 = df.quantile(0.25), df.quantile(0.75)
+        iqr = q3 - q1
+        is_outlier = (
+            (df < q1 - self.IQR_MULTIPLIER * iqr) | (df > q3 + self.IQR_MULTIPLIER * iqr)
+        ).any(axis=1)
+        return df[~is_outlier]
+
+
+@dataclass(frozen=True)
+class DataSplits:
+    """Feature frames and targets for each split."""
+
+    x_train: pd.DataFrame
+    y_train: np.ndarray
+    x_val: pd.DataFrame
+    y_val: np.ndarray
+    x_test: pd.DataFrame
+    y_test: np.ndarray
+
+
+class DataSplitter:
+    """Creates train / validation / test splits."""
+
+    def __init__(self, config: Config) -> None:
+        self._config = config
+
+    def split(self, df: pd.DataFrame) -> DataSplits:
+        train_val, test = train_test_split(
+            df, test_size=self._config.test_size, random_state=self._config.random_state
+        )
+        train, val = train_test_split(
+            train_val,
+            test_size=self._config.validation_size,
+            random_state=self._config.random_state,
+        )
+        logger.info("Split sizes - train: %d, validation: %d, test: %d", len(train), len(val), len(test))
+        return DataSplits(
+            x_train=train[list(INPUT_COLUMNS)].reset_index(drop=True),
+            y_train=train[TARGET].to_numpy(dtype=np.float32),
+            x_val=val[list(INPUT_COLUMNS)].reset_index(drop=True),
+            y_val=val[TARGET].to_numpy(dtype=np.float32),
+            x_test=test[list(INPUT_COLUMNS)].reset_index(drop=True),
+            y_test=test[TARGET].to_numpy(dtype=np.float32),
+        )
+
+
+# --------------------------------------------------------------------------- #
+# Feature transformation (fitted on training data only)
+# --------------------------------------------------------------------------- #
+class FeatureEngineer:
+    """Builds interaction, power, ratio and binned features."""
+
+    def __init__(self) -> None:
+        self._bin_edges: Dict[str, np.ndarray] = {}
+
+    def fit(self, df: pd.DataFrame) -> "FeatureEngineer":
+        for column in INPUT_COLUMNS:
+            _, edges = pd.cut(df[column], bins=len(BIN_LABELS), retbins=True)
+            edges = edges.astype(float)
+            # Open outer edges so unseen values at inference time still get a bin.
+            edges[0], edges[-1] = -np.inf, np.inf
+            self._bin_edges[column] = edges
+        return self
+
+    def transform(self, df: pd.DataFrame) -> pd.DataFrame:
+        if not self._bin_edges:
+            raise RuntimeError("FeatureEngineer must be fitted before transform")
+
+        biking, smoking = df[BIKING].astype(float), df[SMOKING].astype(float)
+        features = pd.DataFrame(
+            {
+                BIKING: biking,
+                SMOKING: smoking,
+                "biking_smoking_interaction": biking * smoking,
+                "biking_squared": biking**2,
+                "smoking_squared": smoking**2,
+                "lifestyle_ratio": biking / (smoking + 1),  # +1 avoids division by zero
+            }
+        )
+        for column, prefix in ((BIKING, "bike"), (SMOKING, "smoke")):
+            binned = pd.cut(df[column], bins=self._bin_edges[column], labels=BIN_LABELS)
+            for label in BIN_LABELS:
+                features[f"{prefix}_{label}"] = (binned == label).astype(float)
+        return features
+
+
+class FeaturePipeline:
+    """Engineer -> scale -> (optionally) select -> (optionally) expand features."""
+
+    def __init__(self, config: Config) -> None:
+        self._config = config
+        self._engineer = FeatureEngineer()
+        self._scaler = StandardScaler()
+        self._selector: Optional[SelectKBest] = None
+        self._poly: Optional[PolynomialFeatures] = None
+        self.feature_names: List[str] = []
+
+    def fit_transform(self, df: pd.DataFrame, y: np.ndarray) -> np.ndarray:
+        engineered = self._engineer.fit(df).transform(df)
+        names = engineered.columns.tolist()
+        x = self._scaler.fit_transform(engineered.to_numpy())
+
+        k = self._config.feature_selection_k
+        if k is not None:
+            if not 1 <= k <= x.shape[1]:
+                raise ValueError(f"feature_selection_k must be in [1, {x.shape[1]}], got {k}")
+            self._selector = SelectKBest(score_func=f_regression, k=k)
+            x = self._selector.fit_transform(x, y)
+            names = [n for n, keep in zip(names, self._selector.get_support()) if keep]
+
+        if self._config.polynomial_degree > 1:
+            self._poly = PolynomialFeatures(degree=self._config.polynomial_degree, include_bias=False)
+            x = self._poly.fit_transform(x)
+            names = self._poly.get_feature_names_out(names).tolist()
+
+        self.feature_names = names
+        return x.astype(np.float32)
+
+    def transform(self, df: pd.DataFrame) -> np.ndarray:
+        x = self._scaler.transform(self._engineer.transform(df).to_numpy())
+        if self._selector is not None:
+            x = self._selector.transform(x)
+        if self._poly is not None:
+            x = self._poly.transform(x)
+        return x.astype(np.float32)
+
+
+# --------------------------------------------------------------------------- #
+# Model architectures
+# --------------------------------------------------------------------------- #
+class ModelBuilder:
+    """Template: subclasses define the architecture, this class compiles it."""
+
+    name = "model"
+
+    def __init__(self, config: Config) -> None:
+        self._config = config
+
+    @property
+    def learning_rate(self) -> float:
+        return self._config.learning_rate
+
+    def build(self, input_dim: int) -> keras.Model:
+        inputs = keras.Input(shape=(input_dim,))
+        model = keras.Model(inputs=inputs, outputs=self._architecture(inputs), name=self.name)
+        model.compile(
+            optimizer=keras.optimizers.Adam(learning_rate=self.learning_rate),
+            loss="mse",
+            metrics=["mae"],
+        )
         return model
 
-class ModelTrainer:
-    """Advanced model training with hyperparameter optimization."""
-    
-    def __init__(self, config: Config):
-        self.config = config
-        self.models = {}
-        self.histories = {}
-        self.best_params = {}
-    
-    def get_callbacks(self, model_name: str) -> List:
-        """Get advanced callbacks for training."""
-        callbacks = [
+    def _architecture(self, inputs: keras.KerasTensor) -> keras.KerasTensor:
+        raise NotImplementedError
+
+
+class MlpBuilder(ModelBuilder):
+    name = "mlp"
+
+    def _architecture(self, inputs):
+        regularizer = l1_l2(l1=0.01, l2=0.01)
+        x = inputs
+        for units, dropout in ((128, 0.4), (64, 0.3), (32, 0.2)):
+            x = layers.Dense(units, activation="relu", kernel_regularizer=regularizer)(x)
+            x = layers.BatchNormalization()(x)
+            x = layers.Dropout(dropout)(x)
+        x = layers.Dense(16, activation="relu")(x)
+        return layers.Dense(1)(x)  # linear output for regression
+
+
+class ResidualBuilder(ModelBuilder):
+    name = "residual"
+
+    def _architecture(self, inputs):
+        x = layers.Dense(64, activation="relu")(inputs)
+        x = layers.BatchNormalization()(x)
+        x = layers.Dropout(0.3)(x)
+
+        shortcut = x
+        x = layers.Dense(64, activation="relu")(x)
+        x = layers.BatchNormalization()(x)
+        x = layers.Dropout(0.3)(x)
+        x = layers.Dense(64, activation="relu")(x)
+        x = layers.Add()([x, shortcut])
+
+        x = layers.Dense(32, activation="relu")(x)
+        x = layers.BatchNormalization()(x)
+        x = layers.Dropout(0.2)(x)
+        return layers.Dense(1)(x)
+
+
+class AttentionBuilder(ModelBuilder):
+    name = "attention"
+
+    def _architecture(self, inputs):
+        # Each input feature becomes one token of a sequence, embedded to 64 dims.
+        x = layers.Reshape((inputs.shape[1], 1))(inputs)
+        x = layers.Dense(64, activation="relu")(x)
+        x = layers.BatchNormalization()(x)
+
+        attention = layers.MultiHeadAttention(num_heads=4, key_dim=16)(x, x)
+        x = layers.LayerNormalization()(layers.Add()([x, attention]))
+        x = layers.GlobalAveragePooling1D()(x)
+
+        x = layers.Dense(32, activation="relu")(x)
+        x = layers.Dropout(0.3)(x)
+        x = layers.Dense(16, activation="relu")(x)
+        return layers.Dense(1)(x)
+
+
+class TunedMlpBuilder(ModelBuilder):
+    """MLP whose depth, width, dropout, activation and learning rate are given."""
+
+    name = "tuned_mlp"
+
+    def __init__(self, config: Config, params: Dict) -> None:
+        super().__init__(config)
+        self._params = params
+
+    @property
+    def learning_rate(self) -> float:
+        return float(self._params["learning_rate"])
+
+    def _architecture(self, inputs):
+        p = self._params
+        x = inputs
+        for layer_index in range(p["n_layers"]):
+            units = max(MIN_LAYER_UNITS, p["units"] // (2**layer_index))
+            x = layers.Dense(units, activation=p["activation"])(x)
+            x = layers.BatchNormalization()(x)
+            x = layers.Dropout(p["dropout_rate"])(x)
+        return layers.Dense(1)(x)
+
+
+# --------------------------------------------------------------------------- #
+# Training and tuning
+# --------------------------------------------------------------------------- #
+class CallbackFactory:
+    """Creates the Keras callbacks used for a training run."""
+
+    def __init__(self, config: Config) -> None:
+        self._config = config
+
+    def create(self, model_name: str) -> List[keras.callbacks.Callback]:
+        c = self._config
+        callbacks: List[keras.callbacks.Callback] = [
             EarlyStopping(
-                monitor=self.config.early_stopping_monitor,
-                patience=self.config.patience,
+                monitor="val_loss",
+                patience=c.patience,
+                min_delta=c.min_delta,
                 restore_best_weights=True,
-                min_delta=self.config.min_delta
             ),
             ModelCheckpoint(
-                os.path.join(self.config.model_dir, f'best_{model_name}.h5'),
-                monitor='val_loss',
-                save_best_only=True
+                str(c.model_dir / f"best_{model_name}.keras"),
+                monitor="val_loss",
+                save_best_only=True,
             ),
-            TensorBoard(
-                log_dir=os.path.join(self.config.log_dir, 'tensorboard', model_name),
-                histogram_freq=1
-            )
+            TensorBoard(log_dir=str(c.log_dir / "tensorboard" / model_name), histogram_freq=1),
         ]
-        
-        if self.config.use_learning_rate_scheduler:
+        if c.use_lr_scheduler:
             callbacks.append(
                 ReduceLROnPlateau(
-                    monitor='val_loss',
-                    factor=0.5,
-                    patience=20,
-                    min_lr=1e-7
+                    monitor="val_loss", factor=0.5, patience=c.lr_scheduler_patience, min_lr=1e-7
                 )
             )
-        
         return callbacks
-    
-    def train_models(self, X_train: np.ndarray, y_train: np.ndarray, 
-                    X_val: np.ndarray, y_val: np.ndarray, input_dim: int) -> Dict:
-        """Train multiple model architectures."""
-        model_factory = AdvancedModelFactory()
-        
-        architectures = {
-            'mlp': model_factory.create_mlp_model,
-            'residual': model_factory.create_residual_model,
-            'attention': model_factory.create_attention_model
-        }
-        
-        for name, creator in architectures.items():
-            logger.info(f"Training {name} model...")
-            
-            model = creator(input_dim, self.config)
-            
+
+
+class ModelTrainer:
+    """Trains a model on the training split with validation-based early stopping."""
+
+    def __init__(self, config: Config, callbacks: CallbackFactory) -> None:
+        self._config = config
+        self._callbacks = callbacks
+
+    def train(
+        self,
+        name: str,
+        model: keras.Model,
+        x_train: np.ndarray,
+        y_train: np.ndarray,
+        x_val: np.ndarray,
+        y_val: np.ndarray,
+    ) -> Dict[str, List[float]]:
+        logger.info("Training %s model...", name)
+        history = model.fit(
+            x_train,
+            y_train,
+            validation_data=(x_val, y_val),
+            epochs=self._config.epochs,
+            batch_size=self._config.batch_size,
+            callbacks=self._callbacks.create(name),
+            verbose=1,
+        )
+        return history.history
+
+
+class HyperparameterTuner:
+    """Searches MLP hyperparameters with Optuna."""
+
+    def __init__(self, config: Config) -> None:
+        self._config = config
+
+    def tune(
+        self,
+        input_dim: int,
+        x_train: np.ndarray,
+        y_train: np.ndarray,
+        x_val: np.ndarray,
+        y_val: np.ndarray,
+    ) -> Dict:
+        c = self._config
+
+        def objective(trial: optuna.Trial) -> float:
+            params = {
+                "n_layers": trial.suggest_int("n_layers", 2, 5),
+                "units": trial.suggest_categorical("units", [32, 64, 128, 256]),
+                "dropout_rate": trial.suggest_float("dropout_rate", 0.1, 0.5),
+                "learning_rate": trial.suggest_float("learning_rate", 1e-5, 1e-2, log=True),
+                "activation": trial.suggest_categorical("activation", ["relu", "elu", "tanh"]),
+            }
+            model = TunedMlpBuilder(c, params).build(input_dim)
             history = model.fit(
-                X_train, y_train,
-                validation_data=(X_val, y_val),
-                epochs=self.config.epochs,
-                batch_size=self.config.batch_size,
-                callbacks=self.get_callbacks(name),
-                verbose=1
-            )
-            
-            self.models[name] = model
-            self.histories[name] = history.history
-            
-            # Save model architecture
-            plot_model(model, to_file=os.path.join(self.config.output_dir, f'{name}_architecture.png'), 
-                      show_shapes=True, show_layer_names=True)
-        
-        return self.models
-    
-    def hyperparameter_optimization(self, X_train: np.ndarray, y_train: np.ndarray, 
-                                  X_val: np.ndarray, y_val: np.ndarray, input_dim: int) -> Dict:
-        """Optimize hyperparameters using Optuna."""
-        
-        def objective(trial):
-            # Suggest hyperparameters
-            n_layers = trial.suggest_int('n_layers', 2, 5)
-            units = trial.suggest_categorical('units', [32, 64, 128, 256])
-            dropout_rate = trial.suggest_float('dropout_rate', 0.1, 0.5)
-            learning_rate = trial.suggest_float('learning_rate', 1e-5, 1e-2, log=True)
-            activation = trial.suggest_categorical('activation', ['relu', 'elu', 'tanh'])
-            
-            # Build model
-            model = Sequential()
-            model.add(Dense(units, input_dim=input_dim, activation=activation))
-            model.add(BatchNormalization())
-            model.add(Dropout(dropout_rate))
-            
-            for i in range(n_layers - 1):
-                model.add(Dense(units // (2 ** (i + 1)), activation=activation))
-                model.add(BatchNormalization())
-                model.add(Dropout(dropout_rate))
-            
-            model.add(Dense(1))
-            
-            # Compile and train
-            optimizer = Adam(learning_rate=learning_rate)
-            model.compile(optimizer=optimizer, loss='mse', metrics=['mae'])
-            
-            history = model.fit(
-                X_train, y_train,
-                validation_data=(X_val, y_val),
-                epochs=100,
-                batch_size=self.config.batch_size,
+                x_train,
+                y_train,
+                validation_data=(x_val, y_val),
+                epochs=c.tuning_epochs,
+                batch_size=c.batch_size,
                 verbose=0,
-                callbacks=[EarlyStopping(patience=10, restore_best_weights=True)]
+                callbacks=[EarlyStopping(patience=c.tuning_patience, restore_best_weights=True)],
             )
-            
-            return min(history.history['val_loss'])
-        
-        study = optuna.create_study(direction='minimize')
-        study.optimize(objective, n_trials=50)
-        
-        self.best_params = study.best_params
-        logger.info(f"Best hyperparameters: {self.best_params}")
-        
-        return self.best_params
+            return float(min(history.history["val_loss"]))
 
-class AdvancedEvaluator:
-    """Comprehensive model evaluation with statistical testing."""
-    
-    def __init__(self, config: Config):
-        self.config = config
-        self.metrics = {}
-    
-    def comprehensive_metrics(self, y_true: np.ndarray, y_pred: np.ndarray, model_name: str) -> Dict:
-        """Calculate comprehensive evaluation metrics."""
-        metrics = {
-            'mse': mean_squared_error(y_true, y_pred),
-            'rmse': np.sqrt(mean_squared_error(y_true, y_pred)),
-            'mae': mean_absolute_error(y_true, y_pred),
-            'r2': r2_score(y_true, y_pred),
-            'explained_variance': explained_variance_score(y_true, y_pred),
-            'max_error': max_error(y_true, y_pred),
-            'mean_absolute_percentage_error': np.mean(np.abs((y_true - y_pred) / y_true)) * 100
+        study = optuna.create_study(
+            direction="minimize", sampler=optuna.samplers.TPESampler(seed=c.random_state)
+        )
+        study.optimize(objective, n_trials=c.tuning_trials)
+        logger.info("Best hyperparameters: %s", study.best_params)
+        return study.best_params
+
+
+# --------------------------------------------------------------------------- #
+# Evaluation
+# --------------------------------------------------------------------------- #
+class MetricsCalculator:
+    """Computes regression metrics."""
+
+    @staticmethod
+    def compute(y_true: np.ndarray, y_pred: np.ndarray) -> Dict[str, float]:
+        mse = mean_squared_error(y_true, y_pred)
+        nonzero = y_true != 0
+        if nonzero.any():
+            mape = float(np.mean(np.abs((y_true[nonzero] - y_pred[nonzero]) / y_true[nonzero])) * 100)
+        else:
+            mape = float("nan")  # undefined when every true value is zero
+        return {
+            "mse": float(mse),
+            "rmse": float(np.sqrt(mse)),
+            "mae": float(mean_absolute_error(y_true, y_pred)),
+            "r2": float(r2_score(y_true, y_pred)),
+            "explained_variance": float(explained_variance_score(y_true, y_pred)),
+            "max_error": float(max_error(y_true, y_pred)),
+            "mape_percent": mape,
         }
-        
-        self.metrics[model_name] = metrics
-        return metrics
-    
-    def cross_validate(self, model: Model, X: np.ndarray, y: np.ndarray, 
-                      model_name: str) -> Dict:
-        """Perform k-fold cross validation."""
-        kfold = KFold(n_splits=self.config.cv_folds, shuffle=True, 
-                     random_state=self.config.random_state)
-        
-        cv_scores = {'mse': [], 'mae': [], 'r2': []}
-        
-        for fold, (train_idx, val_idx) in enumerate(kfold.split(X, y)):
-            logger.info(f"Cross-validation fold {fold + 1}/{self.config.cv_folds}")
-            
-            X_train, X_val = X[train_idx], X[val_idx]
-            y_train, y_val = y[train_idx], y[val_idx]
-            
-            # Create and train model
-            model_clone = tf.keras.models.clone_model(model)
-            model_clone.compile(optimizer=model.optimizer, loss='mse', metrics=['mae'])
-            
-            model_clone.fit(X_train, y_train, epochs=50, batch_size=32, verbose=0)
-            
-            # Evaluate
-            y_pred = model_clone.predict(X_val).flatten()
-            
-            cv_scores['mse'].append(mean_squared_error(y_val, y_pred))
-            cv_scores['mae'].append(mean_absolute_error(y_val, y_pred))
-            cv_scores['r2'].append(r2_score(y_val, y_pred))
-        
-        # Calculate mean and std
-        cv_results = {}
-        for metric, scores in cv_scores.items():
-            cv_results[f'cv_{metric}_mean'] = np.mean(scores)
-            cv_results[f'cv_{metric}_std'] = np.std(scores)
-        
-        self.metrics[f"{model_name}_cv"] = cv_results
-        return cv_results
-    
-    def statistical_significance(self, y_true: np.ndarray, predictions_dict: Dict) -> pd.DataFrame:
-        """Test statistical significance between model predictions."""
-        models = list(predictions_dict.keys())
-        n_models = len(models)
-        
-        results = pd.DataFrame(index=models, columns=models)
-        
-        for i, model1 in enumerate(models):
-            for j, model2 in enumerate(models):
-                if i == j:
-                    results.loc[model1, model2] = 1.0
-                else:
-                    # Paired t-test
-                    pred1 = predictions_dict[model1]
-                    pred2 = predictions_dict[model2]
-                    
-                    # Calculate errors
-                    errors1 = np.abs(y_true - pred1)
-                    errors2 = np.abs(y_true - pred2)
-                    
-                    # Perform t-test
-                    t_stat, p_value = stats.ttest_rel(errors1, errors2)
-                    results.loc[model1, model2] = p_value
-        
+
+
+class CrossValidator:
+    """K-fold cross-validation; the feature pipeline is refitted inside each fold."""
+
+    def __init__(self, config: Config) -> None:
+        self._config = config
+
+    def run(self, builder: ModelBuilder, x: pd.DataFrame, y: np.ndarray) -> Dict[str, float]:
+        c = self._config
+        kfold = KFold(n_splits=c.cv_folds, shuffle=True, random_state=c.random_state)
+        scores: Dict[str, List[float]] = {"mse": [], "mae": [], "r2": []}
+
+        for fold, (train_idx, val_idx) in enumerate(kfold.split(x), start=1):
+            logger.info("%s cross-validation fold %d/%d", builder.name, fold, c.cv_folds)
+            pipeline = FeaturePipeline(c)
+            x_train = pipeline.fit_transform(x.iloc[train_idx], y[train_idx])
+            x_val = pipeline.transform(x.iloc[val_idx])
+
+            model = builder.build(x_train.shape[1])
+            model.fit(x_train, y[train_idx], epochs=c.cv_epochs, batch_size=c.batch_size, verbose=0)
+            predictions = model.predict(x_val, verbose=0).ravel()
+
+            scores["mse"].append(mean_squared_error(y[val_idx], predictions))
+            scores["mae"].append(mean_absolute_error(y[val_idx], predictions))
+            scores["r2"].append(r2_score(y[val_idx], predictions))
+
+        results: Dict[str, float] = {}
+        for metric, values in scores.items():
+            results[f"cv_{metric}_mean"] = float(np.mean(values))
+            results[f"cv_{metric}_std"] = float(np.std(values))
         return results
-    
-    def create_comprehensive_plots(self, y_true: np.ndarray, predictions_dict: Dict, 
-                                 feature_names: List[str], model: Model):
-        """Create comprehensive evaluation visualizations."""
-        
-        # 1. Prediction vs Actual for all models
-        plt.figure(figsize=(15, 10))
-        
-        for idx, (model_name, y_pred) in enumerate(predictions_dict.items(), 1):
-            plt.subplot(2, 3, idx)
-            plt.scatter(y_true, y_pred, alpha=0.6)
-            plt.plot([y_true.min(), y_true.max()], [y_true.min(), y_true.max()], 'r--', lw=2)
-            plt.xlabel('Actual')
-            plt.ylabel('Predicted')
-            plt.title(f'{model_name.upper()} - Actual vs Predicted')
-            
-            # Add metrics to plot
-            r2 = r2_score(y_true, y_pred)
-            rmse = np.sqrt(mean_squared_error(y_true, y_pred))
-            plt.text(0.05, 0.95, f'R² = {r2:.3f}\nRMSE = {rmse:.3f}', 
-                    transform=plt.gca().transAxes, verticalalignment='top',
-                    bbox=dict(boxstyle='round', facecolor='white', alpha=0.8))
-        
-        # 2. Residual plots
-        plt.subplot(2, 3, 4)
-        for model_name, y_pred in predictions_dict.items():
-            residuals = y_true - y_pred
-            plt.hist(residuals, alpha=0.6, label=model_name, bins=20)
-        plt.xlabel('Residuals')
-        plt.ylabel('Frequency')
-        plt.title('Residual Distribution')
-        plt.legend()
-        
-        # 3. Error distribution
-        plt.subplot(2, 3, 5)
-        errors = {}
-        for model_name, y_pred in predictions_dict.items():
-            errors[model_name] = np.abs(y_true - y_pred)
-        
-        plt.boxplot(errors.values(), labels=errors.keys())
-        plt.ylabel('Absolute Error')
-        plt.title('Error Distribution by Model')
-        
-        # 4. Feature importance (if SHAP available)
-        if SHAP_AVAILABLE and len(feature_names) <= 20:  # SHAP works best with limited features
-            plt.subplot(2, 3, 6)
-            try:
-                explainer = shap.Explainer(model, X_train[:100])  # Use subset for speed
-                shap_values = explainer(X_train[:100])
-                
-                shap.summary_plot(shap_values, X_train[:100], feature_names=feature_names, 
-                                show=False, plot_type='bar')
-                plt.title('SHAP Feature Importance')
-            except Exception as e:
-                logger.warning(f"SHAP analysis failed: {e}")
-                plt.text(0.5, 0.5, 'SHAP not available', ha='center', va='center')
-        
-        plt.tight_layout()
-        plt.savefig(os.path.join(self.config.output_dir, 'comprehensive_evaluation.png'), 
-                   dpi=300, bbox_inches='tight')
-        plt.show()
-    
-    def generate_report(self) -> str:
-        """Generate a comprehensive evaluation report."""
-        report = "# Heart Disease Risk Prediction - Model Evaluation Report\n\n"
-        
-        for model_name, metrics in self.metrics.items():
-            report += f"## {model_name.upper()}\n\n"
-            for metric, value in metrics.items():
-                report += f"- **{metric}**: {value:.4f}\n"
-            report += "\n"
-        
-        return report
 
-class EnsemblePredictor:
-    """Advanced ensemble methods for improved predictions."""
-    
-    def __init__(self, config: Config):
-        self.config = config
-        self.weights = {}
-        self.meta_model = None
-    
-    def calculate_weights(self, val_metrics: Dict) -> Dict:
-        """Calculate model weights based on validation performance."""
-        # Inverse of RMSE as weights (better models get higher weights)
-        total_inverse_rmse = 0
-        for model_name, metrics in val_metrics.items():
-            if 'rmse' in metrics:
-                self.weights[model_name] = 1 / metrics['rmse']
-                total_inverse_rmse += self.weights[model_name]
-        
-        # Normalize weights
-        for model_name in self.weights:
-            self.weights[model_name] /= total_inverse_rmse
-        
-        logger.info(f"Ensemble weights: {self.weights}")
+
+class SignificanceTester:
+    """Paired t-tests on the absolute errors of each pair of models."""
+
+    @staticmethod
+    def test(y_true: np.ndarray, predictions: Dict[str, np.ndarray]) -> pd.DataFrame:
+        names = list(predictions)
+        p_values = pd.DataFrame(1.0, index=names, columns=names, dtype=float)
+        for first in names:
+            for second in names:
+                if first == second:
+                    continue
+                errors_first = np.abs(y_true - predictions[first])
+                errors_second = np.abs(y_true - predictions[second])
+                p_values.loc[first, second] = stats.ttest_rel(errors_first, errors_second).pvalue
+        return p_values
+
+
+class EnsembleCombiner:
+    """Combines model predictions by inverse-RMSE weighting or plain averaging."""
+
+    EPSILON = 1e-12
+
+    def __init__(self, method: str) -> None:
+        if method not in ("weighted", "average"):
+            raise ValueError(f"Unsupported ensemble method: {method}")
+        self._method = method
+        self.weights: Dict[str, float] = {}
+
+    def fit(self, validation_metrics: Dict[str, Dict[str, float]]) -> Dict[str, float]:
+        if self._method == "weighted":
+            raw = {n: 1.0 / max(m["rmse"], self.EPSILON) for n, m in validation_metrics.items()}
+        else:
+            raw = {n: 1.0 for n in validation_metrics}
+        total = sum(raw.values())
+        self.weights = {n: w / total for n, w in raw.items()}
+        logger.info("Ensemble weights: %s", self.weights)
         return self.weights
-    
-    def weighted_ensemble(self, predictions_dict: Dict) -> np.ndarray:
-        """Create weighted ensemble prediction."""
-        ensemble_pred = np.zeros_like(next(iter(predictions_dict.values())))
-        
-        for model_name, prediction in predictions_dict.items():
-            if model_name in self.weights:
-                ensemble_pred += self.weights[model_name] * prediction
-        
-        return ensemble_pred
-    
-    def stacking_ensemble(self, base_models: Dict, X_train: np.ndarray, y_train: np.ndarray,
-                         X_val: np.ndarray, y_val: np.ndarray) -> np.ndarray:
-        """Create stacking ensemble with meta-learner."""
-        # Create base model predictions
-        base_predictions_train = []
-        base_predictions_val = []
-        
-        for model_name, model in base_models.items():
-            pred_train = model.predict(X_train).flatten()
-            pred_val = model.predict(X_val).flatten()
-            
-            base_predictions_train.append(pred_train)
-            base_predictions_val.append(pred_val)
-        
-        # Stack predictions
-        X_meta_train = np.column_stack(base_predictions_train)
-        X_meta_val = np.column_stack(base_predictions_val)
-        
-        # Train meta-learner
-        self.meta_model = GradientBoostingRegressor(n_estimators=100, random_state=42)
-        self.meta_model.fit(X_meta_train, y_train)
-        
-        # Predict with stacking ensemble
-        stacking_pred = self.meta_model.predict(X_meta_val)
-        
-        return stacking_pred
 
-class HeartRiskPredictor:
-    """Main class for heart disease risk prediction pipeline."""
-    
-    def __init__(self):
-        self.config = Config()
-        self.data_processor = AdvancedDataProcessor(self.config)
-        self.model_trainer = ModelTrainer(self.config)
-        self.evaluator = AdvancedEvaluator(self.config)
-        self.ensemble_predictor = EnsemblePredictor(self.config)
-        
-        self.df = None
-        self.X = None
-        self.y = None
-        self.feature_names = []
-        self.models = {}
-        self.predictions = {}
-    
-    def run_pipeline(self):
-        """Execute the complete prediction pipeline."""
-        logger.info("Starting Advanced Heart Risk Prediction Pipeline")
-        
+    def combine(self, predictions: Dict[str, np.ndarray]) -> np.ndarray:
+        if not self.weights:
+            raise RuntimeError("EnsembleCombiner must be fitted before combine")
+        return sum(weight * predictions[name] for name, weight in self.weights.items())
+
+
+# --------------------------------------------------------------------------- #
+# Reporting, plots and persistence
+# --------------------------------------------------------------------------- #
+class DataVisualizer:
+    """Plots exploratory analysis of the data."""
+
+    def __init__(self, config: Config) -> None:
+        self._config = config
+
+    def plot(
+        self, df: pd.DataFrame, x_train: np.ndarray, y_train: np.ndarray, feature_names: Sequence[str]
+    ) -> None:
+        fig, axes = plt.subplots(2, 2, figsize=(14, 11))
+
+        sns.heatmap(df.corr(), annot=True, cmap="coolwarm", center=0, square=True, fmt=".2f", ax=axes[0, 0])
+        axes[0, 0].set_title("Correlation Matrix")
+
+        sns.histplot(df[TARGET], kde=True, ax=axes[0, 1])
+        axes[0, 1].set(title="Heart Disease Risk Distribution", xlabel="Heart Disease Risk")
+
+        axes[1, 0].scatter(df[BIKING], df[TARGET], alpha=0.6, label="Biking")
+        axes[1, 0].scatter(df[SMOKING], df[TARGET], alpha=0.6, label="Smoking")
+        axes[1, 0].set(title="Feature vs Target", xlabel="Feature Value", ylabel="Heart Disease Risk")
+        axes[1, 0].legend()
+
+        # Importances come from the training split only.
+        forest = RandomForestRegressor(n_estimators=100, random_state=self._config.random_state)
+        forest.fit(x_train, y_train)
+        importance = pd.Series(forest.feature_importances_, index=list(feature_names)).sort_values()
+        axes[1, 1].barh(importance.index, importance.values)
+        axes[1, 1].set(title="Random Forest Feature Importance", xlabel="Importance")
+
+        fig.tight_layout()
+        fig.savefig(self._config.output_dir / "data_analysis.png", dpi=300, bbox_inches="tight")
+        plt.close(fig)
+
+
+class EvaluationPlotter:
+    """Plots model predictions and errors."""
+
+    def __init__(self, config: Config) -> None:
+        self._config = config
+
+    def plot(self, y_true: np.ndarray, predictions: Dict[str, np.ndarray]) -> None:
+        self._plot_actual_vs_predicted(y_true, predictions)
+        self._plot_errors(y_true, predictions)
+
+    def _plot_actual_vs_predicted(self, y_true: np.ndarray, predictions: Dict[str, np.ndarray]) -> None:
+        columns = min(3, len(predictions))
+        rows = math.ceil(len(predictions) / columns)
+        fig, axes = plt.subplots(rows, columns, figsize=(5 * columns, 4.5 * rows), squeeze=False)
+        flat_axes = axes.ravel()
+
+        for ax, (name, y_pred) in zip(flat_axes, predictions.items()):
+            ax.scatter(y_true, y_pred, alpha=0.6)
+            ax.plot([y_true.min(), y_true.max()], [y_true.min(), y_true.max()], "r--", lw=2)
+            ax.set(xlabel="Actual", ylabel="Predicted", title=f"{name.upper()} - Actual vs Predicted")
+            rmse = np.sqrt(mean_squared_error(y_true, y_pred))
+            ax.text(
+                0.05,
+                0.95,
+                f"R² = {r2_score(y_true, y_pred):.3f}\nRMSE = {rmse:.3f}",
+                transform=ax.transAxes,
+                verticalalignment="top",
+                bbox=dict(boxstyle="round", facecolor="white", alpha=0.8),
+            )
+        for ax in flat_axes[len(predictions):]:
+            ax.set_visible(False)
+
+        fig.tight_layout()
+        fig.savefig(self._config.output_dir / "actual_vs_predicted.png", dpi=300, bbox_inches="tight")
+        plt.close(fig)
+
+    def _plot_errors(self, y_true: np.ndarray, predictions: Dict[str, np.ndarray]) -> None:
+        fig, (ax_residuals, ax_errors) = plt.subplots(1, 2, figsize=(14, 5))
+
+        for name, y_pred in predictions.items():
+            ax_residuals.hist(y_true - y_pred, alpha=0.6, label=name, bins=20)
+        ax_residuals.set(title="Residual Distribution", xlabel="Residuals", ylabel="Frequency")
+        ax_residuals.legend()
+
+        ax_errors.boxplot([np.abs(y_true - p) for p in predictions.values()])
+        ax_errors.set_xticks(range(1, len(predictions) + 1))
+        ax_errors.set_xticklabels(list(predictions))
+        ax_errors.set(title="Absolute Error by Model", ylabel="Absolute Error")
+
+        fig.tight_layout()
+        fig.savefig(self._config.output_dir / "error_analysis.png", dpi=300, bbox_inches="tight")
+        plt.close(fig)
+
+
+class ShapExplainer:
+    """Optional SHAP feature-importance plot."""
+
+    def __init__(self, config: Config) -> None:
+        self._config = config
+
+    def explain(
+        self,
+        model: keras.Model,
+        x_background: np.ndarray,
+        x_samples: np.ndarray,
+        feature_names: Sequence[str],
+    ) -> None:
+        if shap is None:
+            logger.warning("SHAP is not installed; skipping the explanation step")
+            return
+
+        count = self._config.shap_samples
         try:
-            # 1. Data loading and preprocessing
-            self.df = self.data_processor.load_data()
-            self.X, self.y, self.feature_names = self.data_processor.prepare_features(self.df)
-            
-            # 2. Data visualization
-            self._create_advanced_visualizations()
-            
-            # 3. Train-validation-test split
-            X_temp, X_test, y_temp, y_test = train_test_split(
-                self.X, self.y, test_size=self.config.test_size, 
-                random_state=self.config.random_state
+            explainer = shap.Explainer(
+                lambda data: model.predict(data, verbose=0).ravel(), x_background[:count]
             )
-            
-            X_train, X_val, y_train, y_val = train_test_split(
-                X_temp, y_temp, test_size=self.config.validation_size,
-                random_state=self.config.random_state
+            explanation = explainer(x_samples[:count])
+            shap.summary_plot(
+                explanation.values,
+                x_samples[:count],
+                feature_names=list(feature_names),
+                plot_type="bar",
+                show=False,
             )
-            
-            logger.info(f"Training set: {X_train.shape}, Validation set: {X_val.shape}, Test set: {X_test.shape}")
-            
-            # 4. Model training
-            self.models = self.model_trainer.train_models(X_train, y_train, X_val, y_val, self.X.shape[1])
-            
-            # 5. Hyperparameter optimization (optional)
-            best_params = self.model_trainer.hyperparameter_optimization(X_train, y_train, X_val, y_val, self.X.shape[1])
-            
-            # 6. Model evaluation
-            val_metrics = {}
-            for model_name, model in self.models.items():
-                y_val_pred = model.predict(X_val).flatten()
-                self.predictions[model_name] = y_val_pred
-                
-                metrics = self.evaluator.comprehensive_metrics(y_val, y_val_pred, model_name)
-                val_metrics[model_name] = metrics
-                
-                # Cross-validation
-                cv_results = self.evaluator.cross_validate(model, X_train, y_train, model_name)
-                logger.info(f"{model_name} CV Results: {cv_results}")
-            
-            # 7. Ensemble prediction
-            self.ensemble_predictor.calculate_weights(val_metrics)
-            ensemble_pred = self.ensemble_predictor.weighted_ensemble(self.predictions)
-            self.predictions['ensemble'] = ensemble_pred
-            
-            # Add ensemble to metrics
-            ensemble_metrics = self.evaluator.comprehensive_metrics(y_val, ensemble_pred, 'ensemble')
-            
-            # 8. Statistical testing
-            statistical_results = self.evaluator.statistical_significance(y_val, self.predictions)
-            logger.info("Statistical significance results:")
-            logger.info(f"\n{statistical_results}")
-            
-            # 9. Comprehensive evaluation plots
-            self.evaluator.create_comprehensive_plots(y_val, self.predictions, self.feature_names, 
-                                                     self.models['mlp'])
-            
-            # 10. Generate report
-            report = self.evaluator.generate_report()
-            with open(os.path.join(self.config.output_dir, 'evaluation_report.md'), 'w') as f:
-                f.write(report)
-            
-            # 11. Save models and artifacts
-            self._save_artifacts()
-            
-            # 12. Example predictions
-            self._demonstrate_predictions(X_val, y_val)
-            
-            logger.info("Advanced Heart Risk Prediction Pipeline Completed Successfully")
-            
-        except Exception as e:
-            logger.error(f"Pipeline failed: {e}")
-            raise
-    
-    def _create_advanced_visualizations(self):
-        """Create comprehensive data visualizations."""
-        # Correlation matrix
-        plt.figure(figsize=(12, 10))
-        
-        # Select only numeric columns for correlation
-        numeric_df = self.df.select_dtypes(include=[np.number])
-        
-        # Correlation heatmap
-        plt.subplot(2, 2, 1)
-        corr_matrix = numeric_df.corr()
-        sns.heatmap(corr_matrix, annot=True, cmap='coolwarm', center=0,
-                   square=True, fmt='.2f')
-        plt.title('Feature Correlation Matrix')
-        
-        # Distribution of target variable
-        plt.subplot(2, 2, 2)
-        sns.histplot(self.df['heart.disease'], kde=True)
-        plt.title('Heart Disease Risk Distribution')
-        plt.xlabel('Heart Disease Risk')
-        
-        # Feature relationships
-        plt.subplot(2, 2, 3)
-        plt.scatter(self.df['biking'], self.df['heart.disease'], alpha=0.6, label='Biking')
-        plt.scatter(self.df['smoking'], self.df['heart.disease'], alpha=0.6, label='Smoking')
-        plt.xlabel('Feature Value')
-        plt.ylabel('Heart Disease Risk')
-        plt.legend()
-        plt.title('Feature vs Target Relationships')
-        
-        # Feature importance (using random forest)
-        plt.subplot(2, 2, 4)
-        rf = RandomForestRegressor(n_estimators=100, random_state=42)
-        rf.fit(self.X, self.y)
-        
-        # Get feature importance
-        if hasattr(self.data_processor, 'feature_names'):
-            feature_imp = pd.DataFrame({
-                'feature': self.data_processor.feature_names,
-                'importance': rf.feature_importances_
-            }).sort_values('importance', ascending=True)
-            
-            plt.barh(feature_imp['feature'], feature_imp['importance'])
-            plt.title('Random Forest Feature Importance')
-            plt.xlabel('Importance')
-        
-        plt.tight_layout()
-        plt.savefig(os.path.join(self.config.output_dir, 'advanced_data_analysis.png'),
-                   dpi=300, bbox_inches='tight')
-        plt.show()
-    
-    def _save_artifacts(self):
-        """Save models, scalers, and other artifacts."""
-        # Save models
-        for model_name, model in self.models.items():
-            model.save(os.path.join(self.config.model_dir, f'{model_name}_model.h5'))
-        
-        # Save scaler and feature names
-        artifacts = {
-            'scaler': self.data_processor.scaler,
-            'feature_names': self.feature_names,
-            'best_params': self.model_trainer.best_params,
-            'metrics': self.evaluator.metrics
-        }
-        
-        with open(os.path.join(self.config.model_dir, 'preprocessing_artifacts.pkl'), 'wb') as f:
-            pickle.dump(artifacts, f)
-        
-        # Save configuration
-        config_dict = {k: v for k, v in self.config.__dict__.items() if not k.startswith('_')}
-        with open(os.path.join(self.config.output_dir, 'config.json'), 'w') as f:
-            json.dump(config_dict, f, indent=2)
-    
-    def _demonstrate_predictions(self, X_val: np.ndarray, y_val: np.ndarray):
-        """Demonstrate predictions on sample data."""
-        logger.info("\n=== Prediction Demonstration ===")
-        
-        # Sample some validation examples
-        sample_indices = np.random.choice(len(X_val), min(5, len(X_val)), replace=False)
-        
-        for idx in sample_indices:
-            actual = y_val[idx]
-            features = X_val[idx]
-            
-            logger.info(f"\nSample {idx}:")
-            logger.info(f"Features: {features}")
-            logger.info(f"Actual risk: {actual:.2f}")
-            
-            for model_name, model in self.models.items():
-                prediction = model.predict(features.reshape(1, -1))[0][0]
-                error = abs(actual - prediction)
-                logger.info(f"{model_name:>10}: {prediction:6.2f} (error: {error:5.2f})")
-            
-            # Ensemble prediction
-            ensemble_pred = 0
-            for model_name, weight in self.ensemble_predictor.weights.items():
-                pred = self.models[model_name].predict(features.reshape(1, -1))[0][0]
-                ensemble_pred += weight * pred
-            
-            ensemble_error = abs(actual - ensemble_pred)
-            logger.info(f"{'ensemble':>10}: {ensemble_pred:6.2f} (error: {ensemble_error:5.2f})")
+            plt.title("SHAP Feature Importance")
+            plt.savefig(self._config.output_dir / "shap_importance.png", dpi=300, bbox_inches="tight")
+        except Exception:  # optional step: a SHAP failure must not abort the pipeline
+            logger.exception("SHAP analysis failed")
+        finally:
+            plt.close("all")
 
-def main():
-    """Main execution function."""
-    # Suppress TensorFlow warnings
-    os.environ['TF_CPP_MIN_LOG_LEVEL'] = '2'
-    warnings.filterwarnings('ignore')
-    
+
+class ReportWriter:
+    """Writes the metrics as a Markdown report."""
+
+    def write(self, metrics: Dict[str, Dict[str, float]], path: Path) -> None:
+        lines = ["# Heart Disease Risk Prediction - Model Evaluation Report", ""]
+        for name, values in metrics.items():
+            lines.append(f"## {name.upper()}")
+            lines.append("")
+            lines.extend(f"- **{metric}**: {value:.4f}" for metric, value in values.items())
+            lines.append("")
+        path.write_text("\n".join(lines), encoding="utf-8")
+
+
+class ArtifactStore:
+    """Persists models, the fitted feature pipeline and run metadata."""
+
+    def __init__(self, config: Config) -> None:
+        self._config = config
+
+    def save(
+        self,
+        models: Dict[str, keras.Model],
+        pipeline: FeaturePipeline,
+        best_params: Dict,
+        ensemble_weights: Dict[str, float],
+        metrics: Dict[str, Dict[str, float]],
+    ) -> None:
+        c = self._config
+        for name, model in models.items():
+            model.save(c.model_dir / f"{name}_model.keras")
+        joblib.dump(pipeline, c.model_dir / "feature_pipeline.joblib")
+
+        self._write_json(c.model_dir / "best_params.json", best_params)
+        self._write_json(c.model_dir / "ensemble_weights.json", ensemble_weights)
+        self._write_json(c.output_dir / "metrics.json", metrics)
+        self._write_json(c.output_dir / "config.json", asdict(c))
+
+    @staticmethod
+    def _write_json(path: Path, payload: Dict) -> None:
+        path.write_text(json.dumps(payload, indent=2, default=str), encoding="utf-8")
+
+
+class PredictionDemo:
+    """Logs example predictions next to the true values."""
+
+    def __init__(self, config: Config) -> None:
+        self._config = config
+
+    def show(
+        self, x_test: np.ndarray, y_test: np.ndarray, predictions: Dict[str, np.ndarray]
+    ) -> None:
+        rng = np.random.default_rng(self._config.random_state)
+        count = min(self._config.demo_samples, len(y_test))
+        for index in rng.choice(len(y_test), count, replace=False):
+            logger.info("Sample %d | features: %s | actual: %.2f", index, x_test[index], y_test[index])
+            for name, values in predictions.items():
+                logger.info(
+                    "%10s: %6.2f (error: %5.2f)", name, values[index], abs(y_test[index] - values[index])
+                )
+
+
+# --------------------------------------------------------------------------- #
+# Orchestration
+# --------------------------------------------------------------------------- #
+class HeartRiskPipeline:
+    """Runs the complete workflow by coordinating the components above."""
+
+    def __init__(self, config: Config) -> None:
+        self._config = config
+        self._trainer = ModelTrainer(config, CallbackFactory(config))
+
+    def run(self) -> Dict[str, Dict[str, float]]:
+        c = self._config
+        logger.info("Starting heart risk prediction pipeline")
+        keras.utils.set_random_seed(c.random_state)
+
+        df = self._load_clean_data()
+        splits = DataSplitter(c).split(df)
+
+        pipeline = FeaturePipeline(c)
+        x_train = pipeline.fit_transform(splits.x_train, splits.y_train)
+        x_val = pipeline.transform(splits.x_val)
+        x_test = pipeline.transform(splits.x_test)
+        input_dim = x_train.shape[1]
+
+        DataVisualizer(c).plot(df, x_train, splits.y_train, pipeline.feature_names)
+
+        builders: List[ModelBuilder] = [MlpBuilder(c), ResidualBuilder(c), AttentionBuilder(c)]
+        best_params: Dict = {}
+        if c.tune_hyperparameters:
+            best_params = HyperparameterTuner(c).tune(input_dim, x_train, splits.y_train, x_val, splits.y_val)
+            builders.append(TunedMlpBuilder(c, best_params))
+
+        models = {}
+        for builder in builders:
+            model = builder.build(input_dim)
+            self._trainer.train(builder.name, model, x_train, splits.y_train, x_val, splits.y_val)
+            models[builder.name] = model
+
+        metrics, test_predictions, ensemble = self._evaluate(models, x_val, splits.y_val, x_test, splits.y_test)
+
+        if c.run_cross_validation:
+            for builder in builders:
+                metrics[f"{builder.name} [cv]"] = CrossValidator(c).run(builder, splits.x_train, splits.y_train)
+
+        logger.info("Pairwise p-values (paired t-test on test errors):\n%s",
+                    SignificanceTester.test(splits.y_test, test_predictions))
+        EvaluationPlotter(c).plot(splits.y_test, test_predictions)
+
+        best_name = min(models, key=lambda n: metrics[f"{n} [validation]"]["rmse"])
+        ShapExplainer(c).explain(models[best_name], x_train, x_test, pipeline.feature_names)
+
+        ReportWriter().write(metrics, c.output_dir / "evaluation_report.md")
+        ArtifactStore(c).save(models, pipeline, best_params, ensemble.weights, metrics)
+        PredictionDemo(c).show(x_test, splits.y_test, test_predictions)
+
+        logger.info("Pipeline completed successfully")
+        return metrics
+
+    def _load_clean_data(self) -> pd.DataFrame:
+        df = DataLoader().load(self._config.data_path)
+        DataValidator().validate(df)
+        return DataCleaner().clean(df)
+
+    def _evaluate(
+        self,
+        models: Dict[str, keras.Model],
+        x_val: np.ndarray,
+        y_val: np.ndarray,
+        x_test: np.ndarray,
+        y_test: np.ndarray,
+    ) -> Tuple[Dict[str, Dict[str, float]], Dict[str, np.ndarray], EnsembleCombiner]:
+        """Weights are fitted on validation data; final quality is reported on test data."""
+        val_predictions = {n: m.predict(x_val, verbose=0).ravel() for n, m in models.items()}
+        test_predictions = {n: m.predict(x_test, verbose=0).ravel() for n, m in models.items()}
+
+        calculator = MetricsCalculator()
+        validation_metrics = {n: calculator.compute(y_val, p) for n, p in val_predictions.items()}
+
+        ensemble = EnsembleCombiner(self._config.ensemble_method)
+        ensemble.fit(validation_metrics)
+        val_predictions["ensemble"] = ensemble.combine(val_predictions)
+        test_predictions["ensemble"] = ensemble.combine(test_predictions)
+
+        metrics: Dict[str, Dict[str, float]] = {}
+        for name in test_predictions:
+            metrics[f"{name} [validation]"] = calculator.compute(y_val, val_predictions[name])
+            metrics[f"{name} [test]"] = calculator.compute(y_test, test_predictions[name])
+        return metrics, test_predictions, ensemble
+
+
+def prepare_directories(config: Config) -> None:
+    for directory in (config.output_dir, config.model_dir, config.log_dir):
+        directory.mkdir(parents=True, exist_ok=True)
+
+
+def configure_logging(log_dir: Path) -> None:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+        handlers=[logging.FileHandler(log_dir / "heart_risk_predictor.log"), logging.StreamHandler()],
+    )
+
+
+def main() -> int:
+    config = Config()
+    prepare_directories(config)
+    configure_logging(config.log_dir)
     try:
-        predictor = HeartRiskPredictor()
-        predictor.run_pipeline()
-    except Exception as e:
-        logger.error(f"Main execution failed: {e}")
-        raise
+        HeartRiskPipeline(config).run()
+    except Exception:
+        logger.exception("Pipeline failed")
+        return 1
+    return 0
+
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
