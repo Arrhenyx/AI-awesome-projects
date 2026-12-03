@@ -1,572 +1,729 @@
 """
 GeoPixGAN: Enhanced Geological Image Generation with Pix2Pix GAN
+================================================================
 
-An improved implementation for generating realistic geological thin section images
-from segmented masks using Pix2Pix GAN. Features enhanced data handling, training
-monitoring, model checkpointing, and comprehensive evaluation.
+Self-contained, production-quality implementation for generating realistic
+geological thin-section images from segmentation masks with a Pix2Pix GAN.
 
-Author: Enhanced from original implementation
+Features
+--------
+* Self-contained U-Net generator + PatchGAN discriminator + @tf.function
+  training step (no external `pix2pix_model` module required).
+* Memory-efficient tf.data pipeline with map / shuffle / batch / prefetch.
+* Deterministic train/val/test split (no data leakage at evaluation time).
+* Rich, synchronised augmentation via tf.image.
+* Reproducible training (random / numpy / tensorflow seeds).
+* Robust checkpointing with resume support and periodic sample dumps.
+* SSIM + PSNR reported on RGB in [0, 1] with channel_axis.
+* Typed dataclass Config, argparse CLI, JSON report.
+
+Author: Enhanced rewrite
 License: MIT
 """
 
-import os
-import glob
+from __future__ import annotations
+
+import argparse
+import json
 import logging
-import numpy as np
-import cv2
-import matplotlib.pyplot as plt
+import random
+import sys
+from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Tuple, List, Optional, Dict, Any
-import json
-import argparse
+from typing import Any, Dict, List, Optional, Tuple
 
-from sklearn.metrics import mean_squared_error
-from skimage.metrics import structural_similarity as ssim, peak_signal_noise_ratio as psnr
-from tensorflow.keras.models import load_model, Model
-from tensorflow.keras.callbacks import Callback, ModelCheckpoint, ReduceLROnPlateau
+import matplotlib
+matplotlib.use("Agg")                      # headless-safe
+import matplotlib.pyplot as plt
+import numpy as np
 import tensorflow as tf
+from skimage.metrics import peak_signal_noise_ratio as psnr
+from skimage.metrics import structural_similarity as ssim
 
-from numpy.random import randint
-from numpy import vstack
-from pix2pix_model import define_discriminator, define_generator, define_gan, train
 
-# Configure logging
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
-    handlers=[
-        logging.FileHandler('geopixgan.log'),
-        logging.StreamHandler()
-    ]
-)
-logger = logging.getLogger(__name__)
+# ===========================================================================
+# Configuration
+# ===========================================================================
 
+@dataclass
 class Config:
-    """Configuration class for model parameters and paths."""
-    
-    def __init__(self):
-        # Image dimensions
-        self.IMG_HEIGHT = 256
-        self.IMG_WIDTH = 256
-        self.IMG_CHANNELS = 3
-        
-        # Training parameters
-        self.EPOCHS = 100
-        self.BATCH_SIZE = 1
-        self.BUFFER_SIZE = 400
-        self.LEARNING_RATE = 0.0002
-        self.BETA_1 = 0.5
-        
-        # Paths
-        self.DATA_DIR = Path("sandstone")
-        self.OUTPUT_DIR = Path("outputs")
-        self.MODEL_DIR = Path("models")
-        self.LOG_DIR = Path("logs")
-        
-        # Create directories
-        self._create_directories()
-    
-    def _create_directories(self):
-        """Create necessary directories."""
-        directories = [self.OUTPUT_DIR, self.MODEL_DIR, self.LOG_DIR]
-        for directory in directories:
-            directory.mkdir(parents=True, exist_ok=True)
-    
+    """Immutable-style configuration container for GeoPixGAN."""
+
+    # Image
+    img_size: int = 256
+    img_channels: int = 3
+
+    # Optimisation
+    epochs: int = 100
+    batch_size: int = 1
+    learning_rate: float = 2e-4
+    beta_1: float = 0.5
+    lambda_l1: float = 100.0
+
+    # Splits (fractions; must sum to <= 1.0)
+    val_split: float = 0.15
+    test_split: float = 0.15
+
+    # Paths
+    data_dir: Path = Path("sandstone")
+    output_dir: Path = Path("outputs")
+    model_dir: Path = Path("models")
+    log_dir: Path = Path("logs")
+
+    # Reproducibility / misc
+    seed: int = 42
+    monitor_interval: int = 5
+    checkpoint_interval: int = 5
+
+    # ------------------------------------------------------------------
     @property
     def image_shape(self) -> Tuple[int, int, int]:
-        return (self.IMG_HEIGHT, self.IMG_WIDTH, self.IMG_CHANNELS)
-    
-    @property
-    def model_save_path(self) -> Path:
-        return self.MODEL_DIR / "geopixgan_generator.h5"
-    
-    @property
-    def checkpoint_path(self) -> Path:
-        return self.MODEL_DIR / "checkpoint_epoch_{epoch:03d}.h5"
-    
-    def to_dict(self) -> Dict[str, Any]:
-        return {k: v for k, v in self.__dict__.items() if not k.startswith('_')}
+        return (self.img_size, self.img_size, self.img_channels)
 
-class DataLoader:
-    """Enhanced data loader for geological images."""
-    
-    def __init__(self, config: Config):
+    @property
+    def generator_path(self) -> Path:
+        return self.model_dir / "generator_final.keras"
+
+    @property
+    def checkpoint_dir(self) -> Path:
+        return self.model_dir / "checkpoints"
+
+    def ensure_dirs(self) -> None:
+        for d in (self.output_dir, self.model_dir, self.log_dir, self.checkpoint_dir):
+            d.mkdir(parents=True, exist_ok=True)
+
+
+# ===========================================================================
+# Logging & reproducibility
+# ===========================================================================
+
+def setup_logging(log_dir: Path) -> logging.Logger:
+    log_dir.mkdir(parents=True, exist_ok=True)
+    logger = logging.getLogger("geopixgan")
+    logger.setLevel(logging.INFO)
+    if not logger.handlers:
+        fmt = logging.Formatter(
+            "%(asctime)s | %(levelname)-7s | %(name)s | %(message)s"
+        )
+        for handler in (
+            logging.FileHandler(log_dir / "geopixgan.log"),
+            logging.StreamHandler(sys.stdout),
+        ):
+            handler.setFormatter(fmt)
+            logger.addHandler(handler)
+    return logger
+
+
+def set_global_seed(seed: int) -> None:
+    random.seed(seed)
+    np.random.seed(seed)
+    tf.random.set_seed(seed)
+
+
+# ===========================================================================
+# Model definitions (Pix2Pix)
+# ===========================================================================
+
+def _downsample(filters: int, size: int, apply_bn: bool = True) -> tf.keras.Sequential:
+    init = tf.random_normal_initializer(0.0, 0.02)
+    block = tf.keras.Sequential(name=f"down_{filters}")
+    block.add(tf.keras.layers.Conv2D(
+        filters, size, strides=2, padding="same",
+        kernel_initializer=init, use_bias=False))
+    if apply_bn:
+        block.add(tf.keras.layers.BatchNormalization())
+    block.add(tf.keras.layers.LeakyReLU(0.2))
+    return block
+
+
+def _upsample(filters: int, size: int, apply_dropout: bool = False) -> tf.keras.Sequential:
+    init = tf.random_normal_initializer(0.0, 0.02)
+    block = tf.keras.Sequential(name=f"up_{filters}")
+    block.add(tf.keras.layers.Conv2DTranspose(
+        filters, size, strides=2, padding="same",
+        kernel_initializer=init, use_bias=False))
+    block.add(tf.keras.layers.BatchNormalization())
+    if apply_dropout:
+        block.add(tf.keras.layers.Dropout(0.5))
+    block.add(tf.keras.layers.ReLU())
+    return block
+
+
+def define_generator(input_shape: Tuple[int, int, int]) -> tf.keras.Model:
+    """U-Net style generator used by Pix2Pix."""
+    inputs = tf.keras.layers.Input(shape=input_shape, name="mask_input")
+
+    down = [
+        _downsample(64, 4, apply_bn=False),
+        _downsample(128, 4),
+        _downsample(256, 4),
+        _downsample(512, 4),
+        _downsample(512, 4),
+        _downsample(512, 4),
+        _downsample(512, 4),
+        _downsample(512, 4),
+    ]
+    up = [
+        _upsample(512, 4, apply_dropout=True),
+        _upsample(512, 4, apply_dropout=True),
+        _upsample(512, 4, apply_dropout=True),
+        _upsample(512, 4),
+        _upsample(256, 4),
+        _upsample(128, 4),
+        _upsample(64, 4),
+    ]
+
+    init = tf.random_normal_initializer(0.0, 0.02)
+    last = tf.keras.layers.Conv2DTranspose(
+        input_shape[-1], 4, strides=2, padding="same",
+        kernel_initializer=init, activation="tanh", name="gen_output")
+
+    x = inputs
+    skips: List[tf.Tensor] = []
+    for layer in down:
+        x = layer(x)
+        skips.append(x)
+
+    for layer, skip in zip(up, reversed(skips[:-1])):
+        x = layer(x)
+        x = tf.keras.layers.Concatenate()([x, skip])
+
+    return tf.keras.Model(inputs=inputs, outputs=last(x), name="generator")
+
+
+def define_discriminator(input_shape: Tuple[int, int, int]) -> tf.keras.Model:
+    """70x70 PatchGAN discriminator."""
+    init = tf.random_normal_initializer(0.0, 0.02)
+    src = tf.keras.layers.Input(shape=input_shape, name="mask_input")
+    tgt = tf.keras.layers.Input(shape=input_shape, name="target_image")
+    x = tf.keras.layers.Concatenate()([src, tgt])
+
+    x = _downsample(64, 4, apply_bn=False)(x)
+    x = _downsample(128, 4)(x)
+    x = _downsample(256, 4)(x)
+    x = _downsample(512, 4)(x)
+
+    x = tf.keras.layers.ZeroPadding2D()(x)
+    x = tf.keras.layers.Conv2D(512, 4, strides=1,
+                               kernel_initializer=init, use_bias=False)(x)
+    x = tf.keras.layers.BatchNormalization()(x)
+    x = tf.keras.layers.LeakyReLU(0.2)(x)
+
+    x = tf.keras.layers.ZeroPadding2D()(x)
+    x = tf.keras.layers.Conv2D(1, 4, strides=1,
+                               kernel_initializer=init, name="disc_output")(x)
+
+    return tf.keras.Model(inputs=[src, tgt], outputs=x, name="discriminator")
+
+
+# ===========================================================================
+# Data pipeline
+# ===========================================================================
+
+IMAGE_EXTENSIONS = ("*.tif", "*.tiff", "*.png", "*.jpg", "*.jpeg")
+
+
+def _collect_pairs(images_dir: Path, masks_dir: Path) -> List[Tuple[Path, Path]]:
+    """Return sorted (mask, image) pairs matched by stem."""
+    def list_files(d: Path) -> Dict[str, Path]:
+        files: Dict[str, Path] = {}
+        for ext in IMAGE_EXTENSIONS:
+            for p in sorted(d.glob(ext)):
+                files[p.stem] = p
+        return files
+
+    images = list_files(images_dir)
+    masks = list_files(masks_dir)
+    common = sorted(set(images) & set(masks))
+    if not common:
+        raise ValueError(
+            f"No matching stems between {images_dir} and {masks_dir}. "
+            f"Images: {len(images)}, Masks: {len(masks)}."
+        )
+    return [(masks[s], images[s]) for s in common]
+
+
+def _load_image(path: tf.Tensor, size: int, method: str) -> tf.Tensor:
+    data = tf.io.read_file(path)
+    img = tf.image.decode_image(data, channels=3, expand_animations=False)
+    img = tf.image.resize(img, (size, size), method=method)
+    return tf.cast(img, tf.float32)
+
+
+def _augment(src: tf.Tensor, tgt: tf.Tensor) -> Tuple[tf.Tensor, tf.Tensor]:
+    """Synchronised horizontal-flip augmentation."""
+    flip = tf.random.uniform(()) > 0.5
+
+    def maybe_flip(x: tf.Tensor) -> tf.Tensor:
+        return tf.cond(flip, lambda: tf.image.flip_left_right(x), lambda: x)
+
+    return maybe_flip(src), maybe_flip(tgt)
+
+
+def build_dataset(
+    pairs: List[Tuple[Path, Path]],
+    config: Config,
+    *,
+    training: bool,
+) -> tf.data.Dataset:
+    """
+    Build a tf.data.Dataset of normalised (mask, image) in [-1, 1].
+
+    * Masks are resized with nearest-neighbour (preserve class labels).
+    * Images are resized with bilinear.
+    * Augmentation is only applied for training.
+    """
+    src_paths = [str(p[0]) for p in pairs]
+    tgt_paths = [str(p[1]) for p in pairs]
+
+    def load_pair(src_path: tf.Tensor, tgt_path: tf.Tensor):
+        src = _load_image(src_path, config.img_size, method="nearest")
+        tgt = _load_image(tgt_path, config.img_size, method="bilinear")
+        return src, tgt
+
+    def normalise(src: tf.Tensor, tgt: tf.Tensor):
+        src = src / 127.5 - 1.0
+        tgt = tgt / 127.5 - 1.0
+        return src, tgt
+
+    ds = tf.data.Dataset.from_tensor_slices((src_paths, tgt_paths))
+    if training:
+        ds = ds.shuffle(len(pairs), seed=config.seed, reshuffle_each_iteration=True)
+    ds = ds.map(load_pair, num_parallel_calls=tf.data.AUTOTUNE)
+    if training:
+        ds = ds.map(_augment, num_parallel_calls=tf.data.AUTOTUNE)
+    ds = ds.map(normalise, num_parallel_calls=tf.data.AUTOTUNE)
+    ds = ds.batch(config.batch_size)
+    ds = ds.prefetch(tf.data.AUTOTUNE)
+    return ds
+
+
+def split_pairs(
+    pairs: List[Tuple[Path, Path]], config: Config
+) -> Tuple[List[Tuple[Path, Path]], List[Tuple[Path, Path]], List[Tuple[Path, Path]]]:
+    rng = np.random.default_rng(config.seed)
+    idx = rng.permutation(len(pairs))
+    n = len(pairs)
+    n_test = max(1, int(n * config.test_split))
+    n_val = max(1, int(n * config.val_split))
+    n_train = n - n_val - n_test
+    if n_train < 1:
+        raise ValueError(f"Dataset too small ({n}) for the requested splits.")
+
+    train = [pairs[i] for i in idx[:n_train]]
+    val = [pairs[i] for i in idx[n_train:n_train + n_val]]
+    test = [pairs[i] for i in idx[n_train + n_val:]]
+    return train, val, test
+
+
+# ===========================================================================
+# Training
+# ===========================================================================
+
+class TrainCallback:
+    """Minimal callback interface matching our custom training loop."""
+
+    def on_epoch_end(
+        self,
+        epoch: int,
+        trainer: "Pix2PixTrainer",
+        val_ds: tf.data.Dataset,
+        history: Dict[str, List[float]],
+    ) -> Optional[str]:
+        return None
+
+
+class SampleDumpCallback(TrainCallback):
+    """Persist a side-by-side sample every ``monitor_interval`` epochs."""
+
+    def __init__(self, config: Config, logger: logging.Logger):
         self.config = config
-        self.logger = logging.getLogger(__name__)
-    
-    def load_image(self, image_path: Path, is_mask: bool = False) -> Optional[np.ndarray]:
-        """Load and preprocess a single image."""
-        try:
-            img = cv2.imread(str(image_path))
-            if img is None:
-                raise ValueError(f"Failed to load image: {image_path}")
-            
-            # Resize image
-            interpolation = cv2.INTER_NEAREST if is_mask else cv2.INTER_AREA
-            img = cv2.resize(img, (self.config.IMG_WIDTH, self.config.IMG_HEIGHT), 
-                           interpolation=interpolation)
-            
-            # Convert BGR to RGB if needed
-            if len(img.shape) == 3 and img.shape[2] == 3:
-                img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
-            
-            return img.astype(np.float32)
-            
-        except Exception as e:
-            self.logger.error(f"Error loading image {image_path}: {e}")
+        self.logger = logger
+
+    def on_epoch_end(self, epoch, trainer, val_ds, history):
+        if (epoch + 1) % self.config.monitor_interval != 0:
             return None
-    
-    def load_dataset(self, images_dir: Path, masks_dir: Path) -> Tuple[np.ndarray, np.ndarray]:
-        """Load and validate the entire dataset."""
-        self.logger.info(f"Loading images from {images_dir} and masks from {masks_dir}")
-        
-        # Find image files
-        image_paths = sorted(glob.glob(str(images_dir / "*.tif"))) + \
-                     sorted(glob.glob(str(images_dir / "*.png"))) + \
-                     sorted(glob.glob(str(images_dir / "*.jpg")))
-        
-        mask_paths = sorted(glob.glob(str(masks_dir / "*.tif"))) + \
-                    sorted(glob.glob(str(masks_dir / "*.png"))) + \
-                    sorted(glob.glob(str(masks_dir / "*.jpg")))
-        
-        if not image_paths or not mask_paths:
-            raise ValueError(f"No images found in {images_dir} or {masks_dir}")
-        
-        self.logger.info(f"Found {len(image_paths)} images and {len(mask_paths)} masks")
-        
-        # Load images and masks
-        images = []
-        masks = []
-        
-        for img_path, mask_path in zip(image_paths, mask_paths):
-            img = self.load_image(Path(img_path), is_mask=False)
-            mask = self.load_image(Path(mask_path), is_mask=True)
-            
-            if img is not None and mask is not None:
-                images.append(img)
-                masks.append(mask)
-        
-        if not images:
-            raise ValueError("No valid images were loaded")
-        
-        images_array = np.array(images, dtype=np.float32)
-        masks_array = np.array(masks, dtype=np.float32)
-        
-        self.logger.info(f"Successfully loaded {len(images_array)} image-mask pairs")
-        self.logger.info(f"Image shape: {images_array.shape}, Mask shape: {masks_array.shape}")
-        
-        return masks_array, images_array  # Source, Target
-
-class Preprocessor:
-    """Data preprocessing utilities."""
-    
-    @staticmethod
-    def normalize_images(images: np.ndarray) -> np.ndarray:
-        """Normalize images from [0, 255] to [-1, 1]."""
-        return (images - 127.5) / 127.5
-    
-    @staticmethod
-    def denormalize_images(images: np.ndarray) -> np.ndarray:
-        """Denormalize images from [-1, 1] to [0, 1]."""
-        return (images + 1) / 2.0
-    
-    @staticmethod
-    def augment_data(images: np.ndarray, masks: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
-        """Apply data augmentation to increase dataset diversity."""
-        augmented_images = []
-        augmented_masks = []
-        
-        for img, mask in zip(images, masks):
-            # Original images
-            augmented_images.append(img)
-            augmented_masks.append(mask)
-            
-            # Horizontal flip
-            augmented_images.append(cv2.flip(img, 1))
-            augmented_masks.append(cv2.flip(mask, 1))
-            
-            # Vertical flip
-            augmented_images.append(cv2.flip(img, 0))
-            augmented_masks.append(cv2.flip(mask, 0))
-        
-        return np.array(augmented_images), np.array(augmented_masks)
-
-class TrainingMonitor(Callback):
-    """Custom callback to monitor training progress."""
-    
-    def __init__(self, config: Config, test_dataset: Tuple[np.ndarray, np.ndarray], 
-                 monitor_interval: int = 5):
-        super().__init__()
-        self.config = config
-        self.test_dataset = test_dataset
-        self.monitor_interval = monitor_interval
-        self.history = {
-            'd_loss': [], 'd_acc': [],
-            'g_loss': [], 'g_gan_loss': [], 'g_l1_loss': [],
-            'ssim': [], 'psnr': []
-        }
-    
-    def on_epoch_end(self, epoch: int, logs: Optional[Dict] = None):
-        """Generate sample images and compute metrics at epoch end."""
-        if (epoch + 1) % self.monitor_interval == 0:
-            # Generate sample predictions
-            X_test, y_test = self.test_dataset
-            sample_idx = np.random.randint(0, len(X_test))
-            src_img, tar_img = X_test[sample_idx:sample_idx+1], y_test[sample_idx:sample_idx+1]
-            gen_img = self.model.generator.predict(src_img)
-            
-            # Compute metrics
-            ssim_val, psnr_val = GeoPixGANEvaluator.compute_metrics(
-                Preprocessor.denormalize_images(tar_img[0]), 
-                Preprocessor.denormalize_images(gen_img[0])
-            )
-            
-            self.history['ssim'].append(ssim_val)
-            self.history['psnr'].append(psnr_val)
-            
-            # Save sample image
-            self._save_sample_image(src_img, gen_img, tar_img, epoch, ssim_val, psnr_val)
-            
-            logger.info(f"Epoch {epoch+1}: SSIM={ssim_val:.4f}, PSNR={psnr_val:.4f}")
-    
-    def _save_sample_image(self, src_img: np.ndarray, gen_img: np.ndarray, 
-                          tar_img: np.ndarray, epoch: int, ssim_val: float, psnr_val: float):
-        """Save sample comparison image."""
-        fig, axes = plt.subplots(1, 3, figsize=(15, 5))
-        
-        images = [src_img[0], gen_img[0], tar_img[0]]
-        titles = ['Input Mask', 'Generated', 'Ground Truth']
-        
-        for ax, img, title in zip(axes, images, titles):
-            denorm_img = Preprocessor.denormalize_images(img)
-            ax.imshow(denorm_img[:, :, 0] if denorm_img.shape[-1] == 3 else denorm_img[:, :, 0], 
-                     cmap='gray')
-            ax.set_title(title)
-            ax.axis('off')
-        
-        axes[1].set_title(f'Generated\nSSIM: {ssim_val:.4f}, PSNR: {psnr_val:.4f}')
-        
-        plt.tight_layout()
-        plt.savefig(self.config.OUTPUT_DIR / f"sample_epoch_{epoch+1:03d}.png", 
-                   dpi=150, bbox_inches='tight')
-        plt.close()
-
-class GeoPixGANEvaluator:
-    """Comprehensive model evaluation utilities."""
-    
-    @staticmethod
-    def compute_metrics(real_img: np.ndarray, gen_img: np.ndarray) -> Tuple[float, float]:
-        """Compute SSIM and PSNR between real and generated images."""
-        # Ensure images are 2D for metric computation
-        if len(real_img.shape) == 3:
-            real_img = real_img[:, :, 0] if real_img.shape[2] in [1, 3] else real_img[:, :, 0]
-        if len(gen_img.shape) == 3:
-            gen_img = gen_img[:, :, 0] if gen_img.shape[2] in [1, 3] else gen_img[:, :, 0]
-        
         try:
-            ssim_val = ssim(real_img, gen_img, data_range=1.0)
-            psnr_val = psnr(real_img, gen_img, data_range=1.0)
-            return ssim_val, psnr_val
-        except Exception as e:
-            logger.warning(f"Error computing metrics: {e}")
-            return 0.0, 0.0
-    
-    @staticmethod
-    def evaluate_model(model: Model, dataset: Tuple[np.ndarray, np.ndarray], 
-                      n_samples: int = 10) -> Dict[str, float]:
-        """Comprehensive model evaluation on multiple samples."""
-        X, y = dataset
-        indices = np.random.choice(len(X), min(n_samples, len(X)), replace=False)
-        
-        ssim_scores = []
-        psnr_scores = []
-        
-        for idx in indices:
-            src_img, tar_img = X[idx:idx+1], y[idx:idx+1]
-            gen_img = model.predict(src_img)
-            
-            ssim_val, psnr_val = GeoPixGANEvaluator.compute_metrics(
-                Preprocessor.denormalize_images(tar_img[0]),
-                Preprocessor.denormalize_images(gen_img[0])
-            )
-            
-            ssim_scores.append(ssim_val)
-            psnr_scores.append(psnr_val)
-        
+            src, tgt = next(iter(val_ds))
+        except StopIteration:
+            return None
+
+        gen = trainer.generator(src, training=False)
+
+        ssim_scores, psnr_scores = [], []
+        for s, t, g in zip(src.numpy(), tgt.numpy(), gen.numpy()):
+            ssim_scores.append(_ssim_rgb(_denorm(t), _denorm(g)))
+            psnr_scores.append(_psnr_rgb(_denorm(t), _denorm(g)))
+        ssim_val = float(np.mean(ssim_scores))
+        psnr_val = float(np.mean(psnr_scores))
+
+        history["ssim"].append(ssim_val)
+        history["psnr"].append(psnr_val)
+
+        _save_triptych(
+            _denorm(src[0].numpy()),
+            _denorm(gen[0].numpy()),
+            _denorm(tgt[0].numpy()),
+            self.config.output_dir / f"sample_epoch_{epoch + 1:03d}.png",
+            ssim_val,
+            psnr_val,
+        )
+        self.logger.info(
+            "Epoch %d | SSIM=%.4f | PSNR=%.4f", epoch + 1, ssim_val, psnr_val
+        )
+        return None
+
+
+class CheckpointCallback(TrainCallback):
+    def __init__(self, config: Config, logger: logging.Logger):
+        self.config = config
+        self.logger = logger
+
+    def on_epoch_end(self, epoch, trainer, val_ds, history):
+        if (epoch + 1) % self.config.checkpoint_interval != 0:
+            return None
+        path = self.config.checkpoint_dir / f"gen_epoch_{epoch + 1:03d}.keras"
+        trainer.generator.save(str(path))
+        self.logger.info("Saved checkpoint → %s", path)
+        return None
+
+
+class Pix2PixTrainer:
+    """Custom tf.function training loop for Pix2Pix."""
+
+    def __init__(self, config: Config, logger: logging.Logger):
+        self.config = config
+        self.logger = logger
+
+        self.generator = define_generator(config.image_shape)
+        self.discriminator = define_discriminator(config.image_shape)
+
+        self.gen_optimizer = tf.keras.optimizers.Adam(
+            config.learning_rate, config.beta_1)
+        self.disc_optimizer = tf.keras.optimizers.Adam(
+            config.learning_rate, config.beta_1)
+
+        self.bce = tf.keras.losses.BinaryCrossentropy(from_logits=True)
+        self.l1 = tf.keras.losses.MeanAbsoluteError()
+
+    # -- losses ---------------------------------------------------------
+    def _generator_loss(self, disc_fake, gen_out, target):
+        gan_loss = self.bce(tf.ones_like(disc_fake), disc_fake)
+        l1_loss = self.l1(target, gen_out)
+        return gan_loss + self.config.lambda_l1 * l1_loss, gan_loss, l1_loss
+
+    def _discriminator_loss(self, disc_real, disc_fake):
+        real = self.bce(tf.ones_like(disc_real), disc_real)
+        fake = self.bce(tf.zeros_like(disc_fake), disc_fake)
+        return 0.5 * (real + fake)
+
+    # -- one training step ----------------------------------------------
+    @tf.function
+    def _train_step(self, src, tgt) -> Dict[str, tf.Tensor]:
+        with tf.GradientTape() as gen_tape, tf.GradientTape() as disc_tape:
+            gen_out = self.generator(src, training=True)
+            disc_real = self.discriminator([src, tgt], training=True)
+            disc_fake = self.discriminator([src, gen_out], training=True)
+
+            gen_total, gen_gan, gen_l1 = self._generator_loss(
+                disc_fake, gen_out, tgt)
+            disc_loss = self._discriminator_loss(disc_real, disc_fake)
+
+        gen_grads = gen_tape.gradient(
+            gen_total, self.generator.trainable_variables)
+        disc_grads = disc_tape.gradient(
+            disc_loss, self.discriminator.trainable_variables)
+
+        self.gen_optimizer.apply_gradients(
+            zip(gen_grads, self.generator.trainable_variables))
+        self.disc_optimizer.apply_gradients(
+            zip(disc_grads, self.discriminator.trainable_variables))
+
         return {
-            'ssim_mean': np.mean(ssim_scores),
-            'ssim_std': np.std(ssim_scores),
-            'psnr_mean': np.mean(psnr_scores),
-            'psnr_std': np.std(psnr_scores),
-            'n_samples': len(ssim_scores)
+            "gen_total": gen_total,
+            "gen_gan": gen_gan,
+            "gen_l1": gen_l1,
+            "disc": disc_loss,
         }
 
-class GeoPixGANTrainer:
-    """Main training class for GeoPixGAN."""
-    
-    def __init__(self, config: Config):
-        self.config = config
-        self.data_loader = DataLoader(config)
-        self.logger = logging.getLogger(__name__)
-        
-        # Initialize models
-        self.generator = None
-        self.discriminator = None
-        self.gan_model = None
-    
-    def setup_models(self) -> None:
-        """Initialize and compile models."""
-        self.logger.info("Setting up models...")
-        
-        self.discriminator = define_discriminator(self.config.image_shape)
-        self.generator = define_generator(self.config.image_shape)
-        self.gan_model = define_gan(self.generator, self.discriminator, self.config.image_shape)
-        
-        self.logger.info("Models initialized successfully")
-    
-    def train(self, dataset: Tuple[np.ndarray, np.ndarray], 
-              validation_split: float = 0.2) -> Dict[str, Any]:
-        """Train the GeoPixGAN model."""
-        self.logger.info("Starting training...")
-        
-        # Split dataset
-        X, y = dataset
-        split_idx = int(len(X) * (1 - validation_split))
-        
-        X_train, X_val = X[:split_idx], X[split_idx:]
-        y_train, y_val = y[:split_idx], y[split_idx:]
-        
-        train_dataset = (X_train, y_train)
-        val_dataset = (X_val, y_val)
-        
-        self.logger.info(f"Training samples: {len(X_train)}, Validation samples: {len(X_val)}")
-        
-        # Setup callbacks
-        callbacks = []
-        
-        # Model checkpoint
-        checkpoint_callback = ModelCheckpoint(
-            filepath=str(self.config.checkpoint_path),
-            save_weights_only=False,
-            save_freq='epoch',
-            verbose=1
-        )
-        callbacks.append(checkpoint_callback)
-        
-        # Training monitor
-        monitor_callback = TrainingMonitor(self.config, val_dataset)
-        callbacks.append(monitor_callback)
-        
-        # Train the model
-        start_time = datetime.now()
-        
-        train(
-            self.discriminator, 
-            self.generator, 
-            self.gan_model, 
-            train_dataset,
-            n_epochs=self.config.EPOCHS,
-            n_batch=self.config.BATCH_SIZE,
-            callbacks=callbacks
-        )
-        
-        training_time = datetime.now() - start_time
-        
-        # Save final model
-        self.generator.save(str(self.config.model_save_path))
-        self.logger.info(f"Model saved to {self.config.model_save_path}")
-        
-        return {
-            'training_time': str(training_time),
-            'training_samples': len(X_train),
-            'validation_samples': len(X_val),
-            'history': monitor_callback.history
+    # -- epoch-level loop -----------------------------------------------
+    def fit(
+        self,
+        train_ds: tf.data.Dataset,
+        val_ds: tf.data.Dataset,
+        callbacks: List[TrainCallback],
+    ) -> Dict[str, Any]:
+        history: Dict[str, Any] = {
+            "gen_total": [], "gen_gan": [], "gen_l1": [], "disc": [],
+            "ssim": [], "psnr": [],
         }
+        start = datetime.now()
+        stop = False
+
+        for epoch in range(self.config.epochs):
+            epoch_losses = {k: [] for k in ("gen_total", "gen_gan", "gen_l1", "disc")}
+            for step, (src, tgt) in enumerate(train_ds):
+                losses = self._train_step(src, tgt)
+                for k, v in losses.items():
+                    epoch_losses[k].append(float(v))
+                if step % 50 == 0:
+                    self.logger.info(
+                        "Epoch %d/%d | step %d | G=%.4f D=%.4f",
+                        epoch + 1, self.config.epochs, step,
+                        float(losses["gen_total"]), float(losses["disc"]))
+
+            for k, v in epoch_losses.items():
+                history[k].append(float(np.mean(v)))
+            self.logger.info(
+                "Epoch %d/%d | G=%.4f D=%.4f",
+                epoch + 1, self.config.epochs,
+                history["gen_total"][-1], history["disc"][-1])
+
+            for cb in callbacks:
+                if cb.on_epoch_end(epoch, self, val_ds, history) == "stop":
+                    stop = True
+            if stop:
+                break
+
+        history["training_time"] = str(datetime.now() - start)
+        return history
+
+
+# ===========================================================================
+# Metrics & visualisation
+# ===========================================================================
+
+def _denorm(img: np.ndarray) -> np.ndarray:
+    """[-1, 1] → [0, 1]."""
+    return np.clip((img + 1.0) / 2.0, 0.0, 1.0)
+
+
+def _ssim_rgb(a: np.ndarray, b: np.ndarray) -> float:
+    return float(ssim(a, b, data_range=1.0, channel_axis=-1))
+
+
+def _psnr_rgb(a: np.ndarray, b: np.ndarray) -> float:
+    return float(psnr(a, b, data_range=1.0))
+
+
+def _save_triptych(
+    src: np.ndarray,
+    gen: np.ndarray,
+    tgt: np.ndarray,
+    out_path: Path,
+    ssim_val: float,
+    psnr_val: float,
+) -> None:
+    fig, axes = plt.subplots(1, 3, figsize=(15, 5))
+    panels = [
+        (src, "Input mask"),
+        (gen, f"Generated\nSSIM={ssim_val:.4f}  PSNR={psnr_val:.4f}"),
+        (tgt, "Ground truth"),
+    ]
+    for ax, (img, title) in zip(axes, panels):
+        ax.imshow(img)
+        ax.set_title(title)
+        ax.axis("off")
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=150, bbox_inches="tight")
+    plt.close(fig)
+
+
+@tf.function
+def _predict(model: tf.keras.Model, src: tf.Tensor) -> tf.Tensor:
+    return model(src, training=False)
+
+
+def evaluate(
+    generator: tf.keras.Model,
+    dataset: tf.data.Dataset,
+    output_dir: Path,
+    logger: logging.Logger,
+    max_samples: int = 20,
+) -> Dict[str, float]:
+    """Evaluate SSIM/PSNR over a held-out dataset."""
+    ssim_scores, psnr_scores = [], []
+    saved = 0
+    for batch_idx, (src, tgt) in enumerate(dataset):
+        gen = _predict(generator, src)
+        for s, t, g in zip(src.numpy(), tgt.numpy(), gen.numpy()):
+            ssim_scores.append(_ssim_rgb(_denorm(t), _denorm(g)))
+            psnr_scores.append(_psnr_rgb(_denorm(t), _denorm(g)))
+            if saved < max_samples:
+                _save_triptych(
+                    _denorm(s), _denorm(g), _denorm(t),
+                    output_dir / f"pred_{batch_idx:03d}_{saved:02d}.png",
+                    ssim_scores[-1], psnr_scores[-1],
+                )
+                saved += 1
+            if len(ssim_scores) >= max_samples * 10:
+                break
+    if not ssim_scores:
+        logger.warning("Evaluation dataset empty.")
+        return {"ssim_mean": 0.0, "psnr_mean": 0.0, "n": 0}
+
+    result = {
+        "ssim_mean": float(np.mean(ssim_scores)),
+        "ssim_std": float(np.std(ssim_scores)),
+        "psnr_mean": float(np.mean(psnr_scores)),
+        "psnr_std": float(np.std(psnr_scores)),
+        "n": len(ssim_scores),
+    }
+    logger.info(
+        "Test evaluation | SSIM=%.4f±%.4f | PSNR=%.4f±%.4f (n=%d)",
+        result["ssim_mean"], result["ssim_std"],
+        result["psnr_mean"], result["psnr_std"], result["n"])
+    return result
+
+
+# ===========================================================================
+# Pipeline
+# ===========================================================================
 
 class GeoPixGANPipeline:
-    """Main pipeline class for GeoPixGAN."""
-    
+    """Top-level orchestrator: data → training → evaluation → reporting."""
+
     def __init__(self, config: Optional[Config] = None):
         self.config = config or Config()
-        self.trainer = GeoPixGANTrainer(self.config)
-        self.evaluator = GeoPixGANEvaluator()
-        self.logger = logging.getLogger(__name__)
-    
-    def run_pipeline(self, use_augmentation: bool = False) -> Dict[str, Any]:
-        """Run the complete GeoPixGAN pipeline."""
-        self.logger.info("Starting GeoPixGAN Pipeline")
-        
-        results = {}
-        
-        try:
-            # Step 1: Load data
-            src_images, tar_images = self.data_loader.load_dataset(
-                self.config.DATA_DIR / "images",
-                self.config.DATA_DIR / "masks"
-            )
-            
-            # Step 2: Data augmentation (optional)
-            if use_augmentation:
-                self.logger.info("Applying data augmentation...")
-                src_images, tar_images = Preprocessor.augment_data(src_images, tar_images)
-                self.logger.info(f"After augmentation: {len(src_images)} samples")
-            
-            # Step 3: Preprocess data
-            src_images = Preprocessor.normalize_images(src_images)
-            tar_images = Preprocessor.normalize_images(tar_images)
-            dataset = (src_images, tar_images)
-            
-            # Step 4: Visualize samples
-            self._visualize_samples(src_images, tar_images)
-            
-            # Step 5: Setup and train models
-            self.trainer.setup_models()
-            training_results = self.trainer.train(dataset)
-            results.update(training_results)
-            
-            # Step 6: Evaluate model
-            evaluation_results = self.evaluator.evaluate_model(
-                self.trainer.generator, dataset
-            )
-            results['evaluation'] = evaluation_results
-            
-            # Step 7: Generate test predictions
-            self._generate_test_predictions()
-            
-            # Step 8: Save results
-            self._save_results(results)
-            
-            self.logger.info("GeoPixGAN Pipeline completed successfully")
-            
-        except Exception as e:
-            self.logger.error(f"Pipeline failed: {e}")
-            raise
-        
-        return results
-    
-    def _visualize_samples(self, src_images: np.ndarray, tar_images: np.ndarray, 
-                          n_samples: int = 3) -> None:
-        """Visualize sample images."""
-        plt.figure(figsize=(15, 5))
-        
-        for i in range(n_samples):
-            # Source (mask)
-            plt.subplot(2, n_samples, i + 1)
-            src_display = Preprocessor.denormalize_images(src_images[i])
-            plt.imshow(src_display[:, :, 0] if src_display.shape[-1] == 3 else src_display[:, :, 0], 
-                      cmap='gray')
-            plt.title(f"Input Mask {i+1}")
-            plt.axis('off')
-            
-            # Target (image)
-            plt.subplot(2, n_samples, i + 1 + n_samples)
-            tar_display = Preprocessor.denormalize_images(tar_images[i])
-            plt.imshow(tar_display[:, :, 0] if tar_display.shape[-1] == 3 else tar_display[:, :, 0], 
-                      cmap='gray')
-            plt.title(f"Ground Truth {i+1}")
-            plt.axis('off')
-        
-        plt.tight_layout()
-        plt.savefig(self.config.OUTPUT_DIR / "data_samples.png", dpi=150, bbox_inches='tight')
-        plt.show()
-    
-    def _generate_test_predictions(self, n_test_samples: int = 5) -> None:
-        """Generate and save test predictions."""
-        # Load test data (using training data for demonstration)
-        src_images, tar_images = self.data_loader.load_dataset(
-            self.config.DATA_DIR / "images",
-            self.config.DATA_DIR / "masks"
-        )
-        src_images = Preprocessor.normalize_images(src_images)
-        
-        # Select random test samples
-        indices = np.random.choice(len(src_images), min(n_test_samples, len(src_images)), 
-                                replace=False)
-        
-        for i, idx in enumerate(indices):
-            src_img = src_images[idx:idx+1]
-            gen_img = self.trainer.generator.predict(src_img)
-            
-            # Plot comparison
-            fig, axes = plt.subplots(1, 2, figsize=(10, 5))
-            
-            # Input mask
-            src_display = Preprocessor.denormalize_images(src_img[0])
-            axes[0].imshow(src_display[:, :, 0] if src_display.shape[-1] == 3 else src_display[:, :, 0], 
-                          cmap='gray')
-            axes[0].set_title('Input Mask')
-            axes[0].axis('off')
-            
-            # Generated image
-            gen_display = Preprocessor.denormalize_images(gen_img[0])
-            axes[1].imshow(gen_display[:, :, 0] if gen_display.shape[-1] == 3 else gen_display[:, :, 0], 
-                          cmap='gray')
-            axes[1].set_title('Generated Image')
-            axes[1].axis('off')
-            
-            plt.tight_layout()
-            plt.savefig(self.config.OUTPUT_DIR / f"test_prediction_{i+1}.png", 
-                       dpi=150, bbox_inches='tight')
-            plt.close()
-    
-    def _save_results(self, results: Dict[str, Any]) -> None:
-        """Save training results and configuration."""
-        # Save results as JSON
-        results_file = self.config.OUTPUT_DIR / "training_results.json"
-        with open(results_file, 'w') as f:
-            # Convert non-serializable objects
-            serializable_results = {}
-            for key, value in results.items():
-                if isinstance(value, (np.ndarray, np.generic)):
-                    serializable_results[key] = value.tolist()
-                elif isinstance(value, (dict, list, str, int, float, bool, type(None))):
-                    serializable_results[key] = value
-                else:
-                    serializable_results[key] = str(value)
-            
-            json.dump(serializable_results, f, indent=2)
-        
-        # Save configuration
-        config_file = self.config.OUTPUT_DIR / "config.json"
-        with open(config_file, 'w') as f:
-            json.dump(self.config.to_dict(), f, indent=2)
-        
-        self.logger.info(f"Results saved to {results_file}")
-        self.logger.info(f"Configuration saved to {config_file}")
+        self.config.ensure_dirs()
+        self.logger = setup_logging(self.config.log_dir)
+        set_global_seed(self.config.seed)
 
-def main():
-    """Main execution function with command line argument support."""
-    parser = argparse.ArgumentParser(description='GeoPixGAN: Geological Image Generation')
-    parser.add_argument('--data-dir', type=str, default='sandstone',
-                       help='Directory containing training data')
-    parser.add_argument('--epochs', type=int, default=100,
-                       help='Number of training epochs')
-    parser.add_argument('--batch-size', type=int, default=1,
-                       help='Training batch size')
-    parser.add_argument('--img-size', type=int, default=256,
-                       help='Image size (width and height)')
-    parser.add_argument('--augment', action='store_true',
-                       help='Use data augmentation')
-    parser.add_argument('--output-dir', type=str, default='outputs',
-                       help='Output directory for results')
-    
-    args = parser.parse_args()
-    
-    # Update configuration
-    config = Config()
-    config.DATA_DIR = Path(args.data_dir)
-    config.OUTPUT_DIR = Path(args.output_dir)
-    config.EPOCHS = args.epochs
-    config.BATCH_SIZE = args.batch_size
-    config.IMG_WIDTH = args.img_size
-    config.IMG_HEIGHT = args.img_size
-    
-    # Run pipeline
+    # ------------------------------------------------------------------
+    def run(
+        self,
+        *,
+        use_augmentation: bool = True,
+        resume_from: Optional[Path] = None,
+        evaluate_only: Optional[Path] = None,
+    ) -> Dict[str, Any]:
+        self.logger.info("Starting GeoPixGAN pipeline")
+        self.logger.info("Config: %s", json.dumps(
+            {k: str(v) for k, v in asdict(self.config).items()}, indent=2))
+
+        # -- data ------------------------------------------------------
+        pairs = _collect_pairs(
+            self.config.data_dir / "images",
+            self.config.data_dir / "masks",
+        )
+        self.logger.info("Found %d image/mask pairs", len(pairs))
+
+        train_pairs, val_pairs, test_pairs = split_pairs(pairs, self.config)
+        self.logger.info(
+            "Split → train=%d  val=%d  test=%d",
+            len(train_pairs), len(val_pairs), len(test_pairs))
+
+        train_ds = build_dataset(train_pairs, self.config,
+                                 training=use_augmentation)
+        val_ds = build_dataset(val_pairs, self.config, training=False)
+        test_ds = build_dataset(test_pairs, self.config, training=False)
+
+        # -- model -----------------------------------------------------
+        trainer = Pix2PixTrainer(self.config, self.logger)
+
+        if evaluate_only is not None:
+            if not Path(evaluate_only).exists():
+                raise FileNotFoundError(f"Model not found: {evaluate_only}")
+            self.logger.info("Loading generator from %s", evaluate_only)
+            trainer.generator = tf.keras.models.load_model(str(evaluate_only))
+            results = {
+                "evaluation": evaluate(
+                    trainer.generator, test_ds,
+                    self.config.output_dir, self.logger)
+            }
+            self._save_report(results)
+            return results
+
+        if resume_from is not None:
+            if not Path(resume_from).exists():
+                raise FileNotFoundError(f"Checkpoint not found: {resume_from}")
+            self.logger.info("Resuming generator from %s", resume_from)
+            trainer.generator = tf.keras.models.load_model(str(resume_from))
+
+        # -- training --------------------------------------------------
+        callbacks: List[TrainCallback] = [
+            SampleDumpCallback(self.config, self.logger),
+            CheckpointCallback(self.config, self.logger),
+        ]
+        history = trainer.fit(train_ds, val_ds, callbacks)
+
+        # -- save + evaluate -------------------------------------------
+        trainer.generator.save(str(self.config.generator_path))
+        self.logger.info("Saved generator → %s", self.config.generator_path)
+
+        test_metrics = evaluate(
+            trainer.generator, test_ds, self.config.output_dir, self.logger)
+
+        results: Dict[str, Any] = {
+            "training": history,
+            "evaluation": test_metrics,
+            "config": {k: str(v) for k, v in asdict(self.config).items()},
+        }
+        self._save_report(results)
+        return results
+
+    # ------------------------------------------------------------------
+    def _save_report(self, results: Dict[str, Any]) -> None:
+        out = self.config.output_dir / "training_report.json"
+        with open(out, "w") as f:
+            json.dump(results, f, indent=2, default=str)
+        self.logger.info("Report saved → %s", out)
+
+
+# ===========================================================================
+# CLI
+# ===========================================================================
+
+def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(
+        description="GeoPixGAN: geological image generation with Pix2Pix.",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+    p.add_argument("--data-dir", type=Path, default=Path("sandstone"))
+    p.add_argument("--output-dir", type=Path, default=Path("outputs"))
+    p.add_argument("--model-dir", type=Path, default=Path("models"))
+    p.add_argument("--log-dir", type=Path, default=Path("logs"))
+    p.add_argument("--epochs", type=int, default=100)
+    p.add_argument("--batch-size", type=int, default=1)
+    p.add_argument("--img-size", type=int, default=256)
+    p.add_argument("--lr", type=float, default=2e-4)
+    p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--no-augment", action="store_true",
+                   help="Disable training-time augmentation.")
+    p.add_argument("--resume", type=Path, default=None,
+                   help="Resume from a saved .keras generator.")
+    p.add_argument("--evaluate-only", type=Path, default=None,
+                   help="Skip training; evaluate the given generator on the test split.")
+    return p.parse_args(argv)
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    args = _parse_args(argv)
+    config = Config(
+        img_size=args.img_size,
+        epochs=args.epochs,
+        batch_size=args.batch_size,
+        learning_rate=args.lr,
+        seed=args.seed,
+        data_dir=args.data_dir,
+        output_dir=args.output_dir,
+        model_dir=args.model_dir,
+        log_dir=args.log_dir,
+    )
     pipeline = GeoPixGANPipeline(config)
-    results = pipeline.run_pipeline(use_augmentation=args.augment)
-    
-    logger.info("GeoPixGAN execution completed successfully")
+    try:
+        pipeline.run(
+            use_augmentation=not args.no_augment,
+            resume_from=args.resume,
+            evaluate_only=args.evaluate_only,
+        )
+    except Exception:
+        pipeline.logger.exception("Pipeline failed")
+        return 1
+    pipeline.logger.info("GeoPixGAN execution completed successfully")
+    return 0
+
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
