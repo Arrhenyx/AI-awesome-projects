@@ -1,37 +1,94 @@
+
 import calendar
 from colorama import Fore, Style, init
 
-# colorama to use colored output
+
+# Initialize Colorama for cross-platform terminal color support.
 init(autoreset=True)
 
 
-def colored_calendar(year, month):
-    header_color = Fore.GREEN + Style.BRIGHT
-    day_color = Fore.YELLOW
-    weekend_color = Fore.RED
+class ColoredCalendar:
+    """Display a formatted monthly calendar with colored weekdays and weekends."""
 
-    # Fetching the calendar for the specified month and year
-    month_calendar = calendar.monthcalendar(year, month)
-    month_name = calendar.month_name[month]  # Get the full name of the month
-    weekday_names = calendar.day_name  # Get the names of the weekdays
-    print(header_color + f"{month_name} {year}")
-    print(header_color + " ".join(day_color + day[:2] for day in weekday_names))
+    WEEKDAY_COLOR = Fore.YELLOW
+    WEEKEND_COLOR = Fore.RED
+    HEADER_COLOR = Fore.GREEN + Style.BRIGHT
+
+    def __init__(self, year: int, month: int) -> None:
+        """
+        Initialize the calendar.
+
+        Args:
+            year: Calendar year.
+            month: Calendar month (1-12).
+
+        Raises:
+            ValueError: If the year or month is invalid.
+        """
+        if not isinstance(year, int) or isinstance(year, bool) or year < 1:
+            raise ValueError("Year must be a positive integer.")
+
+        if not isinstance(month, int) or isinstance(month, bool):
+            raise ValueError("Month must be an integer.")
+
+        if not 1 <= month <= 12:
+            raise ValueError("Month must be between 1 and 12.")
+
+        self.year = year
+        self.month = month
+
+        self.calendar = calendar.Calendar(firstweekday=calendar.MONDAY)
+
+    def display(self) -> None:
+        """Print the colored monthly calendar."""
+        month_name = calendar.month_name[self.month]
+
+        print()
+        print(self.HEADER_COLOR + f"{month_name} {self.year}".center(28))
+        print()
+
+        # Print weekday headings.
+        weekdays = calendar.day_abbr
+        weekday_header = " ".join(
+            f"{self.WEEKDAY_COLOR}{day:>3}{Style.RESET_ALL}"
+            for day in weekdays
+        )
+        print(weekday_header)
+
+        # Generate and print the calendar weeks.
+        for week in self.calendar.monthdayscalendar(
+            self.year, self.month
+        ):
+            formatted_days = []
+
+            for weekday, day in enumerate(week):
+                if day == 0:
+                    formatted_days.append("   ")
+                    continue
+
+                color = (
+                    self.WEEKEND_COLOR
+                    if weekday >= 5
+                    else self.WEEKDAY_COLOR
+                )
+
+                formatted_days.append(
+                    f"{color}{day:3}{Style.RESET_ALL}"
+                )
+
+            print(" ".join(formatted_days))
+
+        print()
 
 
-    for week in month_calendar:
-        week_str = ""
-        for day in week:
-            if day == 0:
-                week_str += "   "  # Adding space for empty days (days not in the month)
-            else:
-                day_str = f"{day:2d}"  # Formating the day with leading space if needed
-                # Checking if the day is a weekend
-                if calendar.weekday(year, month, day) >= 5:  # Saturday or Sunday
-                    week_str += weekend_color + day_str + " "
-                else:
-                    week_str += day_color + day_str + " "
-        # Printing the formatted week
-        print(week_str)
+def main() -> None:
+    """Application entry point."""
+    year = 2024
+    month = 5
+
+    monthly_calendar = ColoredCalendar(year, month)
+    monthly_calendar.display()
 
 
-colored_calendar(2024, 5)
+if __name__ == "__main__":
+    main()
